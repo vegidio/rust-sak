@@ -39,6 +39,10 @@ impl Store for FailingStore {
         Err(MemoError::Io(std::io::Error::other("this store is broken on purpose")))
     }
 
+    fn clear(&self) -> Result<usize> {
+        Err(MemoError::Io(std::io::Error::other("this store is broken on purpose")))
+    }
+
     fn cleanup(&self) -> Result<()> {
         Ok(())
     }
@@ -87,6 +91,10 @@ impl Store for CountingStore {
 
     fn retain(&self, keep: &mut dyn FnMut(&str) -> bool) -> Result<usize> {
         self.inner.retain(keep)
+    }
+
+    fn clear(&self) -> Result<usize> {
+        self.inner.clear()
     }
 
     fn cleanup(&self) -> Result<()> {

@@ -64,7 +64,7 @@ pub(super) struct DiskStore {
     file: PathBuf,
     /// This store's [`GENERATION`] stamp.
     generation: u64,
-    /// Held for the length of a sweep, so only one runs at a time.
+    /// Held for the length of a sweep or of a [`Store::clear`], so only one of them compacts at a time.
     sweeping: AtomicBool,
     /// Which writes are made durable, and how many are waiting to be.
     ///
@@ -72,6 +72,9 @@ pub(super) struct DiskStore {
     /// durability and recording the outcome see no other write in between. redb grants its write transaction to one
     /// caller at a time anyway, so this costs no concurrency.
     cadence: Mutex<Cadence>,
+    /// How many compactions have run. Test-only.
+    #[cfg(test)]
+    compactions: AtomicU64,
 }
 
 /// Decides which writes commit durably, from [`CacheOpts::flush_every`] and [`CacheOpts::flush_interval`].
@@ -213,6 +216,8 @@ impl DiskStore {
             generation,
             sweeping: AtomicBool::new(false),
             cadence: Mutex::new(Cadence::new(opts)),
+            #[cfg(test)]
+            compactions: AtomicU64::new(0),
         });
 
         open.insert(file, (generation, Arc::downgrade(&store)));
@@ -397,6 +402,48 @@ impl Store for DiskStore {
         Ok(refused)
     }
 
+    fn clear(&self) -> Result<usize> {
+        let mut live = 0_usize;
+        let mut dropped = 0_u64;
+        {
+            let db = self.db.read().unwrap_or_else(PoisonError::into_inner);
+            let mut cadence = self.cadence();
+            let txn = DiskStore::database(&db).begin_write()?;
+            {
+                let mut table = match txn.open_table(ENTRIES) {
+                    Ok(table) => table,
+                    Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+                    Err(err) => return Err(err.into()),
+                };
+
+                // Every record goes, expired and corrupt ones included; only the live ones are counted.
+                table.retain(|_key, record| {
+                    live += usize::from(DiskStore::is_live(record));
+                    dropped += 1;
+                    false
+                })?;
+            }
+
+            // An empty table has no space to give back, so nothing is written and nothing is compacted.
+            if dropped == 0 {
+                txn.abort()?;
+                return Ok(0);
+            }
+
+            DiskStore::commit_durably(txn, &mut cadence)?;
+        }
+
+        // Unlike `cleanup`, a clear must not skip the compaction because a sweep is running: the caller asked for the
+        // space back. It waits for the sweep to end instead, and holds the flag so none starts during its own.
+        while self.sweeping.swap(true, Ordering::AcqRel) {
+            std::thread::sleep(OPEN_RETRY_DELAY);
+        }
+        let _guard = SweepGuard(&self.sweeping);
+        self.compact()?;
+
+        Ok(live)
+    }
+
     fn flush(&self) -> Result<()> {
         let db = self.db.read().unwrap_or_else(PoisonError::into_inner);
         DiskStore::flush_into(DiskStore::database(&db), &mut self.cadence())
@@ -499,11 +546,20 @@ impl DiskStore {
             return Ok(());
         }
 
-        // Compaction is where the space actually comes back, and it is the only part that needs to exclude readers.
+        self.compact()
+    }
+
+    /// Rewrites the database file so the space deleted records held is returned to the filesystem.
+    ///
+    /// Compaction is where the space actually comes back, and it is the only part that needs to exclude readers.
+    fn compact(&self) -> Result<()> {
         let mut db = self.db.write().unwrap_or_else(PoisonError::into_inner);
         db.as_mut()
             .expect("the database is only taken while dropping")
             .compact()?;
+
+        #[cfg(test)]
+        self.compactions.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
     }
@@ -519,6 +575,11 @@ impl DiskStore {
     /// Whether any committed write is still waiting to be made durable. Test-only.
     pub(super) fn has_deferred(&self) -> bool {
         self.cadence().pending > 0
+    }
+
+    /// How many compactions have run. Test-only.
+    pub(super) fn compactions(&self) -> u64 {
+        self.compactions.load(Ordering::Relaxed)
     }
 
     /// How many records the table physically holds, expired ones included. Test-only.

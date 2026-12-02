@@ -302,6 +302,38 @@ impl Memo {
         self.store.retain(&mut keep)
     }
 
+    /// Removes every entry from every tier and returns the space they held to the filesystem. Returns how many live
+    /// entries were removed.
+    ///
+    /// On disk the removal is one write transaction, committed durably, followed by a compaction, so the database file
+    /// shrinks now rather than at the next open. A clear of an empty cache writes and compacts nothing. A
+    /// [`cleanup`](Memo::cleanup) already running is waited for, never skipped, and the compaction excludes readers
+    /// while it rewrites the file. Like [`remove`](Memo::remove), it does not touch the computations in flight: one
+    /// that publishes after the clear is an ordinary new entry.
+    ///
+    /// This blocks for as long as the compaction takes, so from an async task reach for `tokio::task::spawn_blocking`.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use rust_sak::memo::{CacheOpts, Memo};
+    ///
+    /// let memo = Memo::memory(CacheOpts::new())?;
+    /// memo.set_bytes("a", b"1", Duration::MAX)?;
+    /// memo.set_bytes("b", b"2", Duration::MAX)?;
+    ///
+    /// assert_eq!(memo.clear()?, 2);
+    /// assert_eq!(memo.get_bytes("a")?, None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoError::Storage`] if the store fails. On disk nothing is removed when the removal fails; when only
+    /// the compaction fails the entries are gone but their space is not yet returned.
+    pub fn clear(&self) -> Result<usize> {
+        self.store.clear()
+    }
+
     /// Returns the value cached under `key`, running `compute` only when there is not one.
     ///
     /// Concurrent callers asking for the same missing key are coalesced: `compute` runs once and every caller

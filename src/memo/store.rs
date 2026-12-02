@@ -41,6 +41,9 @@ pub(super) trait Store: fmt::Debug + Send + Sync {
     /// refused. `keep` sees each live key once, in no promised order.
     fn retain(&self, keep: &mut dyn FnMut(&str) -> bool) -> Result<usize>;
 
+    /// Removes every entry and returns the space they held. Returns how many live entries were removed.
+    fn clear(&self) -> Result<usize>;
+
     /// Reclaims the space held by entries whose TTL has elapsed. Stores with nothing to reclaim return `Ok(())`.
     fn cleanup(&self) -> Result<()>;
 

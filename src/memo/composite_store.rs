@@ -106,6 +106,15 @@ impl Store for CompositeStore {
         Ok(removed)
     }
 
+    fn clear(&self) -> Result<usize> {
+        // The disk tier holds every live entry, so its count is the cache's. Memory is always visited, so a failing
+        // disk cannot leave entries served from the front tier.
+        let disk = self.disk.clear();
+        self.memory.clear()?;
+
+        disk
+    }
+
     fn cleanup(&self) -> Result<()> {
         self.memory.cleanup()?;
         self.disk.cleanup()

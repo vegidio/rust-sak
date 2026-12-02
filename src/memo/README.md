@@ -41,6 +41,7 @@ Wrap a computation that is expensive to repeat — an HTTP request, a database q
 | `set_bytes`              | `fn(&str, &[u8], Duration) -> Result<()>`                   | Writes raw bytes under a key.                        |
 | `remove`                 | `fn(&str) -> Result<bool>`                                  | Removes a key; whether a live entry was removed.     |
 | `retain`                 | `fn(impl FnMut(&str) -> bool) -> Result<usize>`             | Keeps only the keys accepted; how many were removed. |
+| `clear`                  | `fn() -> Result<usize>`                                     | Removes every entry and returns the disk space.      |
 | `path`                   | `fn() -> Option<&Path>`                                     | The backing directory, or `None` for memory-only.    |
 | `cleanup`                | `fn() -> Result<()>`                                        | Reclaims the space expired entries hold.             |
 | `flush`                  | `fn() -> Result<()>`                                        | Makes every deferred disk write durable.             |
@@ -239,6 +240,8 @@ assert_eq!(memo.retain(|key| !key.starts_with("v1:"))?, 1);
 
 On disk both are committed durably, whatever `flush_every` asks, and a `retain` that removes nothing writes nothing. Neither compacts the file — `cleanup` does that — and neither touches a computation already in flight, so a `get_or_compute` of a key being removed may still publish its value afterwards.
 
+`clear` empties the cache outright, on every tier, and returns how many live entries it removed. Unlike `retain`, it also compacts the disk file at once, so the space comes back now rather than at the next open; a `cleanup` already running is waited for rather than skipped. Clearing an empty cache writes and compacts nothing.
+
 ### TTL, expiry and disk space
 
 A TTL of `Duration::MAX` — or any TTL whose deadline would overflow the clock — **never expires**, on every tier and across reopens of a disk cache. Use it for entries that are invalidated by their key rather than by time.
@@ -286,6 +289,7 @@ The writes in between are still committed, so they are **readable at once** — 
 - **The interval is checked only when a write happens.** There is no timer thread, so a store that goes quiet keeps its deferred writes until the next write, a `flush`, or the drop below.
 - **Dropping the last handle makes them durable,** with one final commit before the store closes. A failure there cannot be reported, so call `flush` yourself when you need to know it worked.
 - **`flush` sets a durability point on demand** — after a batch, say. It is a no-op when nothing is deferred and for a memory-only cache.
+- **`clear` is durable too,** like `remove` and `retain`: its removal is committed durably whatever `flush_every` asks, and persists every deferred write before it.
 
 A store's cadence comes from whichever call opens it, like its sizing. A two-tier cache passes the cadence to its disk tier; the memory tier has nothing to make durable.
 

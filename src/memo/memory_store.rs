@@ -137,6 +137,17 @@ impl Store for MemoryStore {
         Ok(refused.len())
     }
 
+    fn clear(&self) -> Result<usize> {
+        // Counted before invalidating, through the iterator that already skips expired entries, so the count is of
+        // live ones only. Draining the pending work afterwards makes the weighted size drop at once rather than on the
+        // next housekeeping pass.
+        let live = self.cache.iter().count();
+        self.cache.invalidate_all();
+        self.cache.run_pending_tasks();
+
+        Ok(live)
+    }
+
     fn cleanup(&self) -> Result<()> {
         // Nothing is on disk to reclaim; draining the pending work is all there is to do.
         self.cache.run_pending_tasks();

@@ -990,6 +990,119 @@ fn remove_and_retain_surface_a_store_failure() {
     assert!(memo.retain(|_| true).is_err());
 }
 
+// --- clear ---
+
+#[test]
+fn clear_removes_every_entry_on_every_tier_and_counts_the_live_ones() {
+    for (tier, store, _dir) in every_tier() {
+        store.set("a", bytes(b"1"), LONG).unwrap();
+        store.set("b", bytes(b"2"), LONG).unwrap();
+        store.set("stale", bytes(b"3"), SHORT).unwrap();
+        std::thread::sleep(EXPIRED);
+
+        assert_eq!(store.clear().unwrap(), 2, "{tier}: only the live entries are counted");
+        assert!(store.get("a").unwrap().is_none(), "{tier}");
+        assert!(store.get("b").unwrap().is_none(), "{tier}");
+        assert!(store.get("stale").unwrap().is_none(), "{tier}");
+    }
+}
+
+#[test]
+fn clear_shrinks_the_disk_file() {
+    let dir = TempDir::new().unwrap();
+    let store = DiskStore::open(dir.path(), CacheOpts::new()).unwrap();
+
+    let payload = vec![0xAB_u8; 64 * 1024];
+    for index in 0..64 {
+        store.set(&format!("k{index}"), bytes(&payload), LONG).unwrap();
+    }
+
+    let file = dir.path().join("memo.redb");
+    let before = std::fs::metadata(&file).unwrap().len();
+
+    assert_eq!(store.clear().unwrap(), 64);
+    assert_eq!(store.record_count().unwrap(), 0);
+
+    let after = std::fs::metadata(&file).unwrap().len();
+    assert!(after < before, "the file did not shrink: {before} -> {after}");
+}
+
+#[test]
+fn a_cleared_disk_cache_serves_nothing_after_a_reopen() {
+    for two_tier in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let open = || {
+            if two_tier {
+                Memo::memory_disk(dir.path(), CacheOpts::new(), LONG).unwrap()
+            } else {
+                Memo::disk(dir.path(), CacheOpts::new()).unwrap()
+            }
+        };
+
+        {
+            let memo = open();
+            for key in ["a", "b", "c"] {
+                memo.set_bytes(key, b"v", LONG).unwrap();
+            }
+            assert_eq!(memo.clear().unwrap(), 3, "two tiers: {two_tier}");
+        }
+
+        let reopened = open();
+        for key in ["a", "b", "c"] {
+            assert_eq!(reopened.get_bytes(key).unwrap(), None, "two tiers: {two_tier}");
+        }
+    }
+}
+
+#[test]
+fn a_write_after_clear_is_served() {
+    for (tier, store, _dir) in every_tier() {
+        store.set("k", bytes(b"old"), LONG).unwrap();
+        store.clear().unwrap();
+        store.set("k", bytes(b"new"), LONG).unwrap();
+
+        assert_eq!(store.get("k").unwrap().unwrap().value.as_ref(), b"new", "{tier}");
+    }
+}
+
+#[test]
+fn a_memory_only_cache_clears() {
+    let memo = memory();
+    memo.set_bytes("a", b"1", LONG).unwrap();
+    memo.set_bytes("b", b"2", LONG).unwrap();
+
+    assert_eq!(memo.clear().unwrap(), 2);
+    assert_eq!(memo.get_bytes("a").unwrap(), None);
+    assert_eq!(memo.get_bytes("b").unwrap(), None);
+    assert_eq!(memo.clear().unwrap(), 0);
+}
+
+#[test]
+fn clearing_an_empty_disk_store_neither_writes_nor_compacts() {
+    let dir = TempDir::new().unwrap();
+    let store = DiskStore::open(dir.path(), CacheOpts::new()).unwrap();
+
+    // A store that has never been written to has no table at all.
+    assert_eq!(store.clear().unwrap(), 0);
+
+    // One that has, but is empty again, has a table with no rows.
+    store.set("k", bytes(b"v"), LONG).unwrap();
+    store.remove("k").unwrap();
+    let durable = store.durable_writes();
+    let compactions = store.compactions();
+
+    assert_eq!(store.clear().unwrap(), 0);
+    assert_eq!(store.durable_writes(), durable, "nothing was committed");
+    assert_eq!(store.compactions(), compactions, "nothing was compacted");
+}
+
+#[test]
+fn clear_surfaces_a_store_failure() {
+    let memo = Memo::with_store(Arc::new(FailingStore::default()));
+
+    assert!(memo.clear().is_err());
+}
+
 // --- A TTL of Duration::MAX ---
 
 #[test]
