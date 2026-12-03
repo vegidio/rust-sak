@@ -86,6 +86,7 @@ mod probe_file;
 #[cfg(feature = "image-raw")]
 mod raw;
 mod rotate;
+mod transform;
 
 pub use decode_bytes::decode_bytes;
 pub use decode_bytes_with_format::decode_bytes_with_format;
@@ -105,6 +106,7 @@ pub use raw::{
     RawFormat, RawImageInfo, decode_raw_bytes, decode_raw_file, is_raw_bytes, probe_raw_bytes, probe_raw_file,
 };
 pub use rotate::rotate;
+pub use transform::transform;
 
 #[cfg(test)]
 mod tests;

@@ -33,8 +33,8 @@ use rust_sak::image::{
 
 ## Public functions
 
-All are synchronous. Every one that touches a file or a codec returns `Result<T, ImageError>`; `rotate` and `fit`
-are pure pixel arithmetic with nothing to fail, so they return their picture directly.
+All are synchronous. Every one that touches a file or a codec returns `Result<T, ImageError>`; `rotate`, `transform`
+and `fit` are pure pixel arithmetic with nothing to fail, so they return their picture directly.
 
 ### Decoding → `DynamicImage`
 
@@ -58,10 +58,11 @@ are pure pixel arithmetic with nothing to fail, so they return their picture dir
 |----------|------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
 | `rotate` | `fn rotate(image: &DynamicImage, degrees: f64) -> DynamicImage` | Turns an image by **any** angle onto a canvas expanded to contain it. **Positive is clockwise.** The result **carries alpha**. |
 | `fit`    | `fn fit(img: &DynamicImage, bound: NonZeroU32) -> Cow<'_, DynamicImage>` | Scales an image down so its **longer edge equals `bound`**, keeping the aspect ratio. **Never enlarges.** |
+| `transform` | `fn transform(image: &DynamicImage, matrix: [[f64; 2]; 2]) -> DynamicImage` | Maps an image through **any 2x2 linear map** about its centre (turn, mirror, scale, and their products) onto a canvas expanded to contain it. The result **carries alpha**. |
 
 The `image` crate already flips (`imageops::flip_horizontal`, `flip_vertical`), turns by quarter turns
-(`rotate90`/`180`/`270`) and crops (`crop_imm`), and this module does not wrap any of them — `rotate` and `fit` are
-the pieces that were missing.
+(`rotate90`/`180`/`270`) and crops (`crop_imm`), and this module does not wrap any of them — `rotate`, `transform`
+and `fit` are the pieces that were missing.
 
 - **Positive is clockwise**, matching CSS `transform: rotate()` and the direction an on-screen rotation control
   reports, so no caller has to negate. Angles are taken modulo 360.
@@ -74,6 +75,20 @@ the pieces that were missing.
 - **Sampling is bilinear**, weighted by each neighbour's own alpha so a transparent one cannot bleed its colour
   into the edge. The exact quarter turns take the `image` crate's own exact rotations instead, so they neither
   interpolate nor gain a row.
+
+`transform` is `rotate` generalised to a 2x2 matrix, with the same sampler, alpha rule and depth rule:
+
+- **`[[a, b], [c, d]]` takes the offset `(x, y)` from the source's centre to `(a·x + b·y, c·x + d·y)` from the
+  destination's centre**, with y pointing down. A clockwise turn by `t` is `[[cos t, -sin t], [sin t, cos t]]`, a
+  mirror left to right is `[[-1, 0], [0, 1]]`, and a product applies right to left: `turn · mirror` mirrors along the
+  picture's own axis, then turns it.
+- **The canvas is the bounding box**, `ceil(w·|a| + h·|b|)` by `ceil(w·|c| + h·|d|)`, and **at least 1x1** for a
+  non-empty source: an axis scaled to zero answers a line one pixel thick, both answer the centre pixel. That is
+  what a preview animating a mirror through zero needs at its midpoint.
+- **A mirror is exact**: a flip lands every sample on a source pixel, so it equals `imageops::flip_*`.
+- **The canvas is as large as the map makes it**: bounding the scale is the caller's business.
+- **`rotate` is `transform` with a turn**, except at the exact quarter turns, which `rotate` keeps on the `image`
+  crate's exact rotations.
 
 `fit` is the downscale a thumbnail or preview wants:
 

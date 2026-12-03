@@ -1,4 +1,6 @@
-use ::image::{DynamicImage, ImageBuffer, Pixel, Primitive, imageops};
+use ::image::{DynamicImage, ImageBuffer, Pixel, imageops};
+
+use super::transform::{BufferOp, Subpixel, Warp, map_promoted};
 
 /// Rotates an image by an arbitrary angle onto a canvas expanded to contain it.
 ///
@@ -40,216 +42,41 @@ use ::image::{DynamicImage, ImageBuffer, Pixel, Primitive, imageops};
 /// ```
 #[must_use]
 pub fn rotate(image: &DynamicImage, degrees: f64) -> DynamicImage {
-    match image {
-        DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_) => {
-            DynamicImage::ImageLumaA8(rotate_buffer(&image.to_luma_alpha8(), degrees))
-        }
-        DynamicImage::ImageLuma16(_) | DynamicImage::ImageLumaA16(_) => {
-            DynamicImage::ImageLumaA16(rotate_buffer(&image.to_luma_alpha16(), degrees))
-        }
-        DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgba16(_) => {
-            DynamicImage::ImageRgba16(rotate_buffer(&image.to_rgba16(), degrees))
-        }
-        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => {
-            DynamicImage::ImageRgba32F(rotate_buffer(&image.to_rgba32f(), degrees))
-        }
-        // `Rgb8`, `Rgba8`, and whatever `DynamicImage` gains next: eight-bit RGBA loses nothing that the
-        // enumerated arms above would have kept, so it is the right landing place for an unknown variant.
-        _ => DynamicImage::ImageRgba8(rotate_buffer(&image.to_rgba8(), degrees)),
-    }
+    map_promoted(image, &Rotation(degrees))
 }
 
-/// The subpixel types a [`DynamicImage`] is made of, and how each one crosses the `f32` accumulator the sampler
-/// works in.
-///
-/// It exists because the round trip is not uniform: an integral subpixel has to round to nearest and saturate,
-/// while an `f32` one must pass through untouched — rounding it would quantize every value to 0 or 1.
-trait Subpixel: Primitive + 'static {
-    fn to_accumulator(self) -> f32;
-    fn from_accumulator(value: f32) -> Self;
-}
+/// A turn by an angle in degrees, clockwise.
+struct Rotation(f64);
 
-impl Subpixel for u8 {
-    fn to_accumulator(self) -> f32 {
-        f32::from(self)
-    }
+impl BufferOp for Rotation {
+    fn apply<P>(&self, source: &ImageBuffer<P, Vec<P::Subpixel>>) -> ImageBuffer<P, Vec<P::Subpixel>>
+    where
+        P: Pixel + 'static,
+        P::Subpixel: Subpixel,
+    {
+        // Taken modulo 360 first, so 450 degrees is the same quarter turn as 90 and takes the exact path with it.
+        let angle = self.0.rem_euclid(360.0);
 
-    fn from_accumulator(value: f32) -> Self {
-        value.round().clamp(0.0, f32::from(Self::MAX)) as Self
-    }
-}
-
-impl Subpixel for u16 {
-    fn to_accumulator(self) -> f32 {
-        f32::from(self)
-    }
-
-    fn from_accumulator(value: f32) -> Self {
-        value.round().clamp(0.0, f32::from(Self::MAX)) as Self
-    }
-}
-
-impl Subpixel for f32 {
-    fn to_accumulator(self) -> f32 {
-        self
-    }
-
-    fn from_accumulator(value: f32) -> Self {
-        value
-    }
-}
-
-/// The largest number of channels any [`DynamicImage`] pixel has, and so the width of the accumulator.
-const MAX_CHANNELS: usize = 4;
-
-/// Rotates one alpha-bearing buffer. Every caller has already promoted its image, so the last channel is alpha.
-fn rotate_buffer<P>(source: &ImageBuffer<P, Vec<P::Subpixel>>, degrees: f64) -> ImageBuffer<P, Vec<P::Subpixel>>
-where
-    P: Pixel + 'static,
-    P::Subpixel: Subpixel,
-{
-    // Taken modulo 360 first, so 450 degrees is the same quarter turn as 90 and takes the exact path with it.
-    let angle = degrees.rem_euclid(360.0);
-
-    // The exact quarter turns are the `image` crate's own, rather than this sampler's, because at those angles no
-    // interpolation should occur at all. The sampler very nearly agrees - but `cos 90` is 6.1e-17 rather than
-    // zero in binary floating point, so it blends a sliver of the neighbouring pixel about 1e-14 wide. Rounding
-    // to an integer subpixel hides that; an `f32` subpixel keeps it, and so would every pixel of a rotated
-    // 32-float picture. Taking the exact path makes a quarter turn exact by construction rather than by luck,
-    // and it is a memcpy-shaped operation rather than a resample.
-    match angle {
-        0.0 => return source.clone(),
-        90.0 => return imageops::rotate90(source),
-        180.0 => return imageops::rotate180(source),
-        270.0 => return imageops::rotate270(source),
-        _ => {}
-    }
-
-    let (source_width, source_height) = source.dimensions();
-    let (sin, cos) = angle.to_radians().sin_cos();
-
-    let width = round_outward(f64::from(source_width) * cos.abs() + f64::from(source_height) * sin.abs());
-    let height = round_outward(f64::from(source_width) * sin.abs() + f64::from(source_height) * cos.abs());
-
-    let mut destination = ImageBuffer::from_pixel(width, height, zeroed::<P>());
-    if source_width == 0 || source_height == 0 {
-        return destination;
-    }
-
-    // Pixel centers sit at integer indices, so the center of a `w`-wide image is at `w / 2 - 0.5`.
-    let source_center = (
-        f64::from(source_width) / 2.0 - 0.5,
-        f64::from(source_height) / 2.0 - 0.5,
-    );
-    let destination_center = (f64::from(width) / 2.0 - 0.5, f64::from(height) / 2.0 - 0.5);
-
-    for y in 0..height {
-        let offset_y = f64::from(y) - destination_center.1;
-
-        for x in 0..width {
-            let offset_x = f64::from(x) - destination_center.0;
-
-            // The inverse of the clockwise rotation `(x cos - y sin, x sin + y cos)`, which is what takes a
-            // destination pixel back to the source coordinate it was drawn from.
-            let sample_x = offset_x.mul_add(cos, offset_y * sin) + source_center.0;
-            let sample_y = offset_y.mul_add(cos, -offset_x * sin) + source_center.1;
-
-            let Some(pixel) = sample(source, sample_x, sample_y) else {
-                continue;
-            };
-
-            destination.put_pixel(x, y, pixel);
-        }
-    }
-
-    destination
-}
-
-/// Bilinearly samples `source` at a real-valued coordinate, returning `None` where no source pixel covers it.
-///
-/// Colors are accumulated weighted by their own alpha and divided back out at the end, so a neighbor that is
-/// transparent contributes its coverage but not its color. Blending a transparent black neighbor in directly is
-/// what gives a naively rotated photograph a dark fringe along its new edges.
-fn sample<P>(source: &ImageBuffer<P, Vec<P::Subpixel>>, x: f64, y: f64) -> Option<P>
-where
-    P: Pixel + 'static,
-    P::Subpixel: Subpixel,
-{
-    let (width, height) = source.dimensions();
-
-    // Every caller promoted its buffer, so the last channel is the alpha the sampler weights by.
-    let alpha = P::CHANNEL_COUNT as usize - 1;
-
-    let left = x.floor();
-    let top = y.floor();
-
-    // A coordinate is covered while its floor is within one pixel of the image, which is what lets the outermost
-    // half-pixel of the source blend out to transparent instead of ending on a hard, aliased edge.
-    if left < -1.0 || top < -1.0 || left >= f64::from(width) || top >= f64::from(height) {
-        return None;
-    }
-
-    // Both are within one pixel of the image, so an `i64` holds them whatever the dimensions.
-    let (left, top) = (left as i64, top as i64);
-    let (fraction_x, fraction_y) = ((x - left as f64) as f32, (y - top as f64) as f32);
-
-    let weights = [
-        (left, top, (1.0 - fraction_x) * (1.0 - fraction_y)),
-        (left + 1, top, fraction_x * (1.0 - fraction_y)),
-        (left, top + 1, (1.0 - fraction_x) * fraction_y),
-        (left + 1, top + 1, fraction_x * fraction_y),
-    ];
-
-    let mut accumulator = [0.0_f32; MAX_CHANNELS];
-    let mut coverage = 0.0_f32;
-
-    for (sample_x, sample_y, weight) in weights {
-        if sample_x < 0 || sample_y < 0 || sample_x >= i64::from(width) || sample_y >= i64::from(height) {
-            continue;
+        // The exact quarter turns are the `image` crate's own, rather than the sampler's, because at those angles
+        // no interpolation should occur at all. The sampler very nearly agrees - but `cos 90` is 6.1e-17 rather
+        // than zero in binary floating point, so it blends a sliver of the neighbouring pixel about 1e-14 wide.
+        // Rounding to an integer subpixel hides that; an `f32` subpixel keeps it, and so would every pixel of a
+        // rotated 32-float picture. Taking the exact path makes a quarter turn exact by construction rather than
+        // by luck, and it is a memcpy-shaped operation rather than a resample.
+        match angle {
+            0.0 => return source.clone(),
+            90.0 => return imageops::rotate90(source),
+            180.0 => return imageops::rotate180(source),
+            270.0 => return imageops::rotate270(source),
+            _ => {}
         }
 
-        let pixel = source.get_pixel(sample_x as u32, sample_y as u32);
-        let values = pixel.channels();
+        let (sin, cos) = angle.to_radians().sin_cos();
 
-        let weighted_alpha = values[alpha].to_accumulator() * weight;
-        for channel in 0..alpha {
-            accumulator[channel] += values[channel].to_accumulator() * weighted_alpha;
-        }
-        coverage += weighted_alpha;
+        // The clockwise turn `(x cos - y sin, x sin + y cos)`, and its inverse, which is its transpose exactly:
+        // inverting it numerically would divide by a `cos² + sin²` that floating point does not always make 1.
+        Warp::with_inverse([[cos, -sin], [sin, cos]], [[cos, sin], [-sin, cos]]).apply(source)
     }
-
-    // Every covering neighbor was fully transparent, so the destination keeps the transparent pixel it started as.
-    if coverage <= 0.0 {
-        return None;
-    }
-
-    let mut pixel = zeroed::<P>();
-    let values = pixel.channels_mut();
-    for channel in 0..alpha {
-        values[channel] = P::Subpixel::from_accumulator(accumulator[channel] / coverage);
-    }
-    values[alpha] = P::Subpixel::from_accumulator(coverage);
-
-    Some(pixel)
-}
-
-/// A fully transparent pixel of `P`: all channels at zero, alpha included.
-fn zeroed<P: Pixel>() -> P
-where
-    P::Subpixel: Subpixel,
-{
-    *P::from_slice(&[P::Subpixel::from_accumulator(0.0); MAX_CHANNELS][..P::CHANNEL_COUNT as usize])
-}
-
-/// Rounds a bounding-box dimension outward, tolerating the last few bits of floating-point noise.
-///
-/// A bare `ceil` would answer 268 for a box that is 267.0000000001 wide only because `cos` and `sin` are not
-/// exact, so the value is first settled to six decimal places — far finer than any real dimension, far coarser
-/// than the error.
-fn round_outward(value: f64) -> u32 {
-    let settled = (value * 1e6).round() / 1e6;
-
-    settled.ceil().max(0.0) as u32
 }
 
 #[cfg(test)]
