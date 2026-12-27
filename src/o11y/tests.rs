@@ -1032,7 +1032,7 @@ fn an_instrumented_future_holds_its_span_during_a_poll_and_not_between_polls() {
         depths: Arc::clone(&depths),
     };
 
-    let mut instrumented = Box::pin(future.instrument(Span::__enter("async work", Vec::new())));
+    let mut instrumented = std::pin::pin!(future.instrument(Span::__enter("async work", Vec::new())));
 
     let waker = std::task::Waker::noop();
     let mut context = std::task::Context::from_waker(waker);
