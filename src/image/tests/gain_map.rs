@@ -191,6 +191,69 @@ fn files_from_macos_are_read() {
     }
 }
 
+/// Programs that change a file rarely bring the index of its images up to date.
+#[test]
+fn a_gain_map_is_found_where_the_index_is_wrong() {
+    let bytes = fixture("gain_map.jpg");
+    let expected = read_gain_map_bytes(&bytes).unwrap().unwrap();
+    let body = bytes.windows(4).position(|bytes| bytes == b"MPF\0").unwrap();
+    let after_index = body - 2 + usize::from(u16::from_be_bytes([bytes[body - 2], bytes[body - 1]]));
+    let second = body
+        + 4
+        + bytes[body..]
+            .windows(3)
+            .skip(4)
+            .position(|b| b == [0xFF, 0xD8, 0xFF])
+            .unwrap();
+    let insert = |at: usize, what: &[u8]| [&bytes[..at], what, &bytes[at..]].concat();
+
+    let mut other = Vec::new();
+    encode_writer(&picture(), &mut other, ImageFormat::Jpeg, None).unwrap();
+    let index = bytes[body - 4..after_index].to_vec();
+    let mut variants = vec![
+        (
+            "a comment after the index",
+            insert(after_index, b"\xFF\xFE\0\x0Ccomments!!"),
+        ),
+        ("padding ahead of the gain map", insert(second, &[0; 100])),
+        ("another picture ahead of the gain map", insert(second, &other)),
+        ("something after the gain map", [bytes.as_slice(), b"more"].concat()),
+        ("no index", [&bytes[..body - 4], &bytes[after_index..]].concat()),
+    ];
+    // The size of the gain map, which is the second image: too short, and past the end of the file.
+    let little_endian = index[8..10] == *b"II";
+    let size = bytes.len() - second;
+    let number = |n: usize| {
+        if little_endian {
+            (n as u32).to_le_bytes()
+        } else {
+            (n as u32).to_be_bytes()
+        }
+    };
+    let at = body
+        + index
+            .windows(4)
+            .rposition(|bytes| bytes == number(size))
+            .expect("the size")
+        - 4;
+    for (name, wrong) in [("too short", 700), ("too long", size * 2)] {
+        let mut changed = bytes.clone();
+        changed[at..at + 4].copy_from_slice(&number(wrong));
+        variants.push((name, changed));
+    }
+
+    for (name, bytes) in variants {
+        assert_eq!(probe_bytes(&bytes).unwrap().hdr, Some(Hdr::GainMap), "{name}");
+        assert!(
+            read_gain_map_bytes(&bytes).unwrap().as_ref() == Some(&expected),
+            "{name}"
+        );
+    }
+
+    // The picture says it has a gain map, but it was cut off.
+    assert_eq!(read_gain_map_bytes(&bytes[..second]).unwrap(), None);
+}
+
 #[test]
 fn what_cannot_be_written_is_refused() {
     let good = GainMap::new(gray(), parameters(false, 0x40));

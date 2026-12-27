@@ -4,7 +4,7 @@
 //! A JPEG is a series of segments, each a marker, a 16-bit length and a body, up to the compressed data. The `APPn`
 //! segments are for applications, and start with a name saying whose they are.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use ::image::DynamicImage;
@@ -264,8 +264,40 @@ pub(super) fn append_gain_map(picture: &mut Vec<u8>, index_end: usize, gain_map:
     picture.extend_from_slice(gain_map);
 }
 
+/// Where the JPEG that starts at `from` ends, found by its own markers. `None` if it runs out first.
+///
+/// An index often has this wrong, as few programs that change a file bring it up to date.
+fn jpeg_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut at = from + 2;
+    loop {
+        at += bytes.get(at..)?.iter().position(|&byte| byte == 0xFF)?;
+        match *bytes.get(at + 1)? {
+            // Padding.
+            0xFF => at += 1,
+            // An 0xFF in the compressed data, and markers with nothing after them.
+            0x00 | 0x01 | 0xD0..=0xD8 => at += 2,
+            0xD9 => return Some(at + 2),
+            _ => {
+                let length = bytes.get(at + 2..)?.first_chunk()?;
+                at += 2 + usize::from(u16::from_be_bytes(*length)).max(2);
+            }
+        }
+    }
+}
+
+/// The JPEGs that come after the picture, whatever is between them.
+fn following_images(jpeg: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    let mut at = jpeg_end(jpeg, 0);
+    std::iter::from_fn(move || {
+        let rest = at?;
+        let start = rest + jpeg[rest..].windows(3).position(|bytes| bytes == [0xFF, 0xD8, 0xFF])?;
+        at = jpeg_end(jpeg, start);
+        Some(start..at.unwrap_or(jpeg.len()))
+    })
+}
+
 /// Where an MPF index says the other images in the file are.
-fn secondary_images(jpeg: &[u8]) -> Vec<Range<usize>> {
+fn indexed_images(jpeg: &[u8]) -> Vec<Range<usize>> {
     let Some(body) = segments(jpeg)
         .into_iter()
         .find(|(marker, body)| *marker == APP2 && jpeg[body.clone()].starts_with(MPF))
@@ -279,8 +311,11 @@ fn secondary_images(jpeg: &[u8]) -> Vec<Range<usize>> {
         .into_iter()
         .filter_map(|(offset, size)| {
             let from = start.checked_add(offset)?;
-            let to = from.checked_add(size)?;
-            (to <= jpeg.len()).then_some(from..to)
+            if !jpeg.get(from..)?.starts_with(&[0xFF, 0xD8]) {
+                return None;
+            }
+            let to = jpeg_end(jpeg, from).unwrap_or_else(|| from.saturating_add(size).min(jpeg.len()));
+            Some(from..to)
         })
         .collect()
 }
@@ -336,7 +371,11 @@ fn parameters(jpeg: &[u8]) -> Option<std::result::Result<Parameters, String>> {
 
 /// Reads the gain map that follows the picture in `jpeg`, turned upright with it.
 pub(super) fn read_gain_map(jpeg: &[u8]) -> Result<Option<GainMap>> {
-    for range in secondary_images(jpeg) {
+    // A program that puts something in ahead of the gain map and does not know of the index leaves it pointing at the
+    // wrong place. Then look for it, though only in a picture that says it has one.
+    let declared = matches!(probe_hdr(&mut Cursor::new(jpeg)), Ok(Some(_)));
+    let following = declared.then(|| following_images(jpeg)).into_iter().flatten();
+    for range in indexed_images(jpeg).into_iter().chain(following) {
         let secondary = &jpeg[range];
         let Some(parameters) = parameters(secondary) else {
             continue;

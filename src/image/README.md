@@ -227,6 +227,7 @@ if let Some(gain_map) = read_gain_map_file("photo.jpg")? {
 - **It was made for the original picture.** After an edit that changes brightness or color it still applies, but no longer exactly.
 - **AVIF and HEIF viewers disagree on turned gain maps.** When the EXIF records an orientation, those two get turned pixels and a normal orientation instead.
 - A JPEG gets both the ISO 21496-1 metadata and the older Ultra HDR properties, for readers that know only one.
+- **A wrong index does not hide it.** A JPEG lists where its gain map is, and programs that edit the metadata often leave that out of date. It is then looked for among the images after the picture.
 - The private gain maps of iPhones before iOS 18 are not read.
 
 ## RAW decoding (`image-raw`)
