@@ -1,4 +1,4 @@
-use super::ImageFormat;
+use super::{ImageFormat, MetadataKind};
 
 /// A convenience alias for results returned by this module.
 pub type Result<T> = std::result::Result<T, ImageError>;
@@ -9,8 +9,9 @@ pub type Result<T> = std::result::Result<T, ImageError>;
 /// native formats, and the dedicated `webp`/`avif`/`heif` crates ([`ImageError::Webp`]/[`ImageError::Avif`]/
 /// [`ImageError::Heif`]) for those formats. The remaining variants cover this module's own dispatch failures.
 ///
-/// With the `image-raw` feature on, camera RAW adds two more: `ImageError::Raw` wraps the `zenraw` decoder's own
-/// error the same way, and `ImageError::NotRaw` is this module's own refusal.
+/// With the `image-raw` feature on, camera RAW adds three more: `ImageError::Raw` wraps the `zenraw` decoder's own
+/// error the same way, and `ImageError::NotRaw` and `ImageError::RawMetadataUnsupported` are this module's own
+/// refusals.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError {
     /// A native-format (`bmp`/`gif`/`jpeg`/`png`/`tiff`) decode or encode failed.
@@ -47,6 +48,13 @@ pub enum ImageError {
     #[cfg(feature = "image-raw")]
     #[error("the bytes are not a camera raw file")]
     NotRaw,
+    /// The camera RAW file keeps its metadata in a container this module does not read.
+    ///
+    /// Metadata comes from the TIFF-based formats (NEF, CR2, ARW, DNG, PEF and others), not from CR3, RAF, ORF or RW2.
+    /// This is an error rather than empty metadata because the file most likely does have some.
+    #[cfg(feature = "image-raw")]
+    #[error("reading metadata from this camera raw container is not supported")]
+    RawMetadataUnsupported,
     /// A file path had no extension, or one that maps to no supported format.
     #[error("could not determine an image format from the file extension")]
     UnknownExtension,
@@ -60,5 +68,24 @@ pub enum ImageError {
         expected: ImageFormat,
         /// The format the supplied options actually tune.
         options: ImageFormat,
+    },
+    /// The [`Metadata`](super::Metadata) to write includes a kind the target format has no place for.
+    ///
+    /// [`Metadata::retain_supported`](super::Metadata::retain_supported) drops such kinds ahead of time.
+    #[error("{format:?} cannot store {kind} metadata")]
+    UnsupportedMetadata {
+        /// The format being encoded to.
+        format: ImageFormat,
+        /// The kind it cannot store.
+        kind: MetadataKind,
+    },
+    /// A block in the [`Metadata`](super::Metadata) to write is malformed, too large for the target format, or an ICC
+    /// profile for a different kind of pixels.
+    #[error("invalid {kind} metadata: {reason}")]
+    InvalidMetadata {
+        /// The kind of the block at fault.
+        kind: MetadataKind,
+        /// What is wrong with it.
+        reason: String,
     },
 }

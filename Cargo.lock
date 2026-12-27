@@ -214,9 +214,9 @@ dependencies = [
 
 [[package]]
 name = "avif-rs"
-version = "26.10.3"
+version = "26.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b791f6df67f5e5c1601225a9e5f0b46789fc8702283aad7310027363dbe9901"
+checksum = "1bd6c1a214f6d58c6ddf486d1f961202d19cab784f531da09d356065292d1541"
 dependencies = [
  "bindgen",
  "image",
@@ -1266,9 +1266,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heif-rs"
-version = "26.10.3"
+version = "26.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc5863cecbc91f3b87a0cb508e864f76bafac4b772420ab26b5fa7219c939253"
+checksum = "5f9337649e0f74293695d180dd2551d5f7b913655d772278393a14c8ba61a4e2"
 dependencies = [
  "bindgen",
  "image",
@@ -4532,9 +4532,9 @@ dependencies = [
 
 [[package]]
 name = "webp-rs"
-version = "26.10.3"
+version = "26.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd13d85b965ff37598865cb160449e6b0b77d1f03992513885b587ca88d6d927"
+checksum = "d0391c15df2dc7192e5b3bbafa1eba33972adbd8b036c574a40c8ffe53b9c7ad"
 dependencies = [
  "bindgen",
  "image",

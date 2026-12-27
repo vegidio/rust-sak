@@ -2,14 +2,14 @@ use std::io::Write;
 
 use ::image::DynamicImage;
 
-use super::dispatch::{encode_into, resolve_options};
 use super::error::Result;
-use super::{EncodeOptions, ImageFormat};
+use super::{EncodeOptions, ImageFormat, Metadata, encode_writer_with_metadata};
 
 /// Encodes `image` in the given `format` and writes the bytes to `writer`.
 ///
 /// Unlike [`encode_file`](super::encode_file), a writer carries no file extension, so the target `format` is explicit.
-/// `options` may be `None` (encode with the format's defaults) or `Some(_)`.
+/// `options` may be `None` (encode with the format's defaults) or `Some(_)`. No metadata is written; use
+/// [`encode_writer_with_metadata`](super::encode_writer_with_metadata) to keep it.
 ///
 /// # Errors
 ///
@@ -26,6 +26,5 @@ pub fn encode_writer(
     format: ImageFormat,
     options: Option<EncodeOptions>,
 ) -> Result<()> {
-    let options = resolve_options(format, options)?;
-    encode_into(image, options, writer)
+    encode_writer_with_metadata(image, writer, format, options, &Metadata::default())
 }

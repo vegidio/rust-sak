@@ -1,7 +1,11 @@
+use std::io::{Read, Seek};
+
 use ::image::{DynamicImage, ImageBuffer};
 use ::zenpixels::{PixelBuffer, PixelDescriptor};
 
 use super::super::error::{ImageError, Result};
+use super::super::metadata::{Metadata, StoredMetadata};
+use super::super::tiff_ifd;
 use super::{RawFormat, RawImageInfo};
 
 /// Converts the decoder's [`PixelBuffer`] into a [`DynamicImage::ImageRgb16`]. Shared by every RAW decode entry
@@ -113,4 +117,22 @@ pub(super) fn probe_raw(bytes: &[u8], format: Option<RawFormat>) -> Result<RawIm
         model: info.model,
         is_dng: info.is_dng,
     })
+}
+
+/// Reads the EXIF and XMP of a RAW file whose container is a TIFF, touching only its tag directories.
+///
+/// Whatever profile the file declares is left out: developing it produces sRGB, not the camera's own color space.
+pub(in crate::image) fn read_raw_metadata(reader: &mut (impl Read + Seek)) -> Result<Metadata> {
+    /// Enough for every signature a RAW file is recognized by.
+    const SIGNATURE: u64 = 4096;
+
+    if let Some(stored) = tiff_ifd::read(reader)? {
+        return Ok(Metadata::from_stored(StoredMetadata { icc: None, ..stored }, false));
+    }
+
+    let mut start = Vec::new();
+    reader.rewind()?;
+    reader.take(SIGNATURE).read_to_end(&mut start)?;
+    ensure_raw(&start)?;
+    Err(ImageError::RawMetadataUnsupported)
 }

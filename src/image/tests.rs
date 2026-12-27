@@ -1,7 +1,9 @@
 use ::image::{ColorType, DynamicImage, Rgb, RgbImage};
 
-use super::dispatch::make_compatible;
+use super::dispatch::{make_compatible, writes_grayscale};
 use super::*;
+
+mod metadata;
 
 /// An 8x8 RGB gradient — RGB (no alpha) so every format, including JPEG, can encode it.
 fn sample_image() -> DynamicImage {
@@ -573,6 +575,28 @@ fn bmp_and_jpeg_write_a_sixteen_bit_picture_with_their_own_hook() {
 
 // ── Color profile ──────────────────────────────────────────────────────────────────────────────────────────────
 
+/// Which ICC profiles a TIFF takes is decided from the color type before the conversion, so the two have to agree.
+#[test]
+fn tiff_writes_grayscale_exactly_when_the_conversion_keeps_it() {
+    let rgba = DynamicImage::ImageRgba8(sample_image().to_rgba8());
+    for image in [
+        DynamicImage::ImageLuma8(rgba.to_luma8()),
+        DynamicImage::ImageLuma16(rgba.to_luma16()),
+        DynamicImage::ImageLumaA8(rgba.to_luma_alpha8()),
+        DynamicImage::ImageLumaA16(rgba.to_luma_alpha16()),
+        sample_image(),
+        rgba,
+    ] {
+        let written = make_compatible(&image, ImageFormat::Tiff).map_or(image.color(), |converted| converted.color());
+        assert_eq!(
+            writes_grayscale(image.color(), ImageFormat::Tiff),
+            !written.has_color(),
+            "{:?}",
+            image.color()
+        );
+    }
+}
+
 mod color_profile {
     use std::cell::Cell;
     use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
@@ -809,7 +833,8 @@ mod color_profile {
 
     // ── Containers: WebP, AVIF, HEIF ──
     //
-    // None of the three encoders can embed a profile, so these files are encoded plainly and then rewritten.
+    // These files are encoded plainly and then rewritten by hand, so that reading a profile is tested independently of
+    // the encoders that embed one.
 
     /// A plain (`VP8 `) WebP turned into an extended one carrying `profile` in an `ICCP` chunk.
     fn webp_with_icc(simple: &[u8], width: u32, height: u32, profile: &[u8]) -> Vec<u8> {
@@ -943,7 +968,7 @@ mod color_profile {
         profile
     }
 
-    fn probe_via_file(bytes: &[u8], format: ImageFormat) -> ImageInfo {
+    pub(super) fn probe_via_file(bytes: &[u8], format: ImageFormat) -> ImageInfo {
         let path = std::env::temp_dir().join(format!(
             "rust_sak_container_{}_{:?}.{}",
             std::process::id(),
@@ -1799,6 +1824,48 @@ mod raw {
             narrow.as_bytes(),
             "the general entry point and the narrow one decode the same pixels",
         );
+    }
+
+    #[test]
+    fn raw_metadata_is_read_from_a_tiff_container() {
+        let exif = super::metadata::exif_block(true, 6);
+        let profile = super::metadata::icc_profile(b"RGB ");
+        let mut dng = red_dng();
+        crate::image::tiff_ifd::embed(&mut dng, Some(&exif), Some(&profile), Some(b"<xmp/>")).unwrap();
+
+        let path = std::env::temp_dir().join(format!("rust_sak_raw_metadata_{}.dng", std::process::id()));
+        std::fs::write(&path, &dng).unwrap();
+        let metadata = read_metadata_file(&path);
+        let image = decode_file(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let metadata = metadata.unwrap();
+        let mut tags = super::metadata::tags(&metadata.exif.clone().unwrap());
+        assert!(tags.remove(&(0, 272)).is_some(), "the model the fixture itself records");
+        assert_eq!(tags, super::metadata::tags(&super::metadata::exif_block(true, 1)),);
+        assert_eq!(metadata.xmp.as_deref(), Some(&b"<xmp/>"[..]));
+        // The picture is developed to sRGB, which is not what the file's profile describes.
+        assert_eq!(metadata.icc, None);
+
+        // And it goes with the developed picture into another format.
+        let mut jpeg = Vec::new();
+        encode_writer_with_metadata(&image.unwrap(), &mut jpeg, ImageFormat::Jpeg, None, &metadata).unwrap();
+        assert_eq!(read_metadata_bytes(&jpeg).unwrap(), metadata);
+    }
+
+    #[test]
+    fn raw_metadata_outside_a_tiff_container_is_refused() {
+        let cr3 = b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01crx isom";
+        assert!(matches!(
+            read_metadata_bytes(cr3),
+            Err(ImageError::RawMetadataUnsupported)
+        ));
+
+        let path = std::env::temp_dir().join(format!("rust_sak_not_raw_{}.nef", std::process::id()));
+        std::fs::write(&path, encode(&sample_image(), ImageFormat::Png)).unwrap();
+        let result = read_metadata_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(result, Err(ImageError::NotRaw)));
     }
 
     #[test]

@@ -1,12 +1,18 @@
-//! Finds the color profile the `avif`/`heif`/`webp` containers declare, by walking their boxes and chunks rather than
-//! asking the codecs, none of which report it.
+//! Finds the name of the color profile the `avif`/`heif`/`webp` containers declare, by walking their boxes and chunks
+//! rather than asking the codecs, which need the whole file for it and do not name CICP codes. Also finds a WebP's
+//! orientation, for the same reason.
 //!
 //! - **WebP:** the RIFF `ICCP` chunk, which an extended (`VP8X`) file places ahead of the image data.
 //! - **AVIF and HEIF:** the primary item's `colr` property, reached from `meta` through `pitm`, `iprp`/`ipco` and
 //!   `ipma`. It holds either an ICC profile (`prof`/`rICC`) or CICP codes (`nclx`).
 
+use std::io::{self, Read, Seek, SeekFrom};
+
+use ::image::metadata::Orientation;
+
 use super::ImageFormat;
 use super::icc::{self, read_u32};
+use super::metadata::strip_exif_prefix;
 
 /// The bytes ran out before the answer was found: the input is a prefix of the file, or a truncated file.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +79,46 @@ fn riff_chunk(bytes: &[u8]) -> Result<Split<'_>, Truncated> {
         .ok_or(Truncated)?;
     let padded = (8 + size + (size & 1)).min(bytes.len());
     Ok((kind, data, &bytes[padded..]))
+}
+
+/// The orientation a WebP's `EXIF` chunk records. No such chunk, and one that cannot be read, is no orientation.
+///
+/// The chunk comes after the pixels, so this skips from one chunk header to the next instead of reading the file. Both
+/// the decode and the probes ask here, which is what keeps them in agreement.
+pub(super) fn webp_orientation(reader: &mut (impl Read + Seek)) -> Orientation {
+    webp_exif(reader)
+        .ok()
+        .flatten()
+        .and_then(|exif| Orientation::from_exif_chunk(strip_exif_prefix(&exif)))
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+fn webp_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0; 12];
+    reader.seek(SeekFrom::Start(0))?;
+    reader.read_exact(&mut header)?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        return Ok(None);
+    }
+
+    let mut first = true;
+    loop {
+        // Running out of chunks ends the search as an error, which the caller takes for "not there".
+        let mut chunk = [0; 8];
+        reader.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes(chunk[4..8].try_into().expect("four bytes"));
+        match &chunk[0..4] {
+            b"EXIF" => {
+                let mut exif = Vec::new();
+                reader.by_ref().take(size.into()).read_to_end(&mut exif)?;
+                return Ok(Some(exif));
+            }
+            // Only an extended file has room for metadata.
+            kind if first && kind != b"VP8X" => return Ok(None),
+            _ => reader.seek(SeekFrom::Current(i64::from(size) + i64::from(size & 1)))?,
+        };
+        first = false;
+    }
 }
 
 // ── AVIF and HEIF ──────────────────────────────────────────────────────────────────────────────────────────────

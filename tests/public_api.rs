@@ -115,8 +115,35 @@ mod github {
 #[cfg(feature = "image")]
 mod image {
     use rust_sak::image::{
-        EncodeOptions, ImageError, ImageFormat, decode_bytes, encode_writer, format_from_bytes, probe_bytes, rotate,
+        EncodeOptions, ImageError, ImageFormat, Metadata, MetadataKind, decode_bytes, encode_file_with_metadata,
+        encode_writer, encode_writer_with_metadata, format_from_bytes, probe_bytes, read_metadata_bytes,
+        read_metadata_file, rotate,
     };
+
+    #[test]
+    fn metadata_round_trips_through_the_public_api() {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4));
+        let metadata = Metadata::default().with_xmp("<x:xmpmeta/>");
+
+        let mut bytes = Vec::new();
+        encode_writer_with_metadata(&image, &mut bytes, ImageFormat::WebP, None, &metadata).unwrap();
+        assert_eq!(read_metadata_bytes(&bytes).unwrap(), metadata);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picture.png");
+        encode_file_with_metadata(&image, &path, None, &metadata).unwrap();
+        assert_eq!(read_metadata_file(&path).unwrap(), metadata);
+
+        // What a format cannot hold is a public, matchable error.
+        let err = encode_writer_with_metadata(&image, &mut Vec::new(), ImageFormat::Bmp, None, &metadata).unwrap_err();
+        assert!(matches!(
+            err,
+            ImageError::UnsupportedMetadata {
+                format: ImageFormat::Bmp,
+                kind: MetadataKind::Xmp
+            }
+        ));
+    }
 
     #[test]
     fn a_png_round_trips_through_the_public_api() {

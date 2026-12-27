@@ -12,11 +12,15 @@
 //! - [`format_from_bytes`] — detect the [`ImageFormat`] from magic bytes without decoding.
 //! - [`probe_bytes`] / [`probe_file`] — read an image's metadata ([`ImageInfo`]: dimensions, color type, bit
 //!   depth, color profile) from its header without decoding the pixels.
+//! - [`read_metadata_bytes`] / [`read_metadata_file`] — read the EXIF, ICC and XMP blocks ([`Metadata`]) without
+//!   decoding the pixels.
 //! - [`rotate`] — turn an image by any angle onto a canvas expanded to contain it, clockwise for a positive
 //!   angle, with the uncovered area left transparent.
 //! - [`fit`] — scale an image down so its longer edge equals a bound, keeping the aspect ratio and never enlarging.
 //! - [`encode_file`] — encode and save to a path, format chosen from its extension.
 //! - [`encode_writer`] — encode and write to any [`Write`](std::io::Write) sink with an explicit [`ImageFormat`].
+//! - [`encode_file_with_metadata`] / [`encode_writer_with_metadata`] — the same, with [`Metadata`] written into the
+//!   image.
 //!
 //! Lossy/codec-specific settings are supplied per format via [`EncodeOptions`]; pass `None` to use sensible defaults.
 //!
@@ -72,32 +76,42 @@ mod decode_bytes;
 mod decode_bytes_with_format;
 mod decode_file;
 mod dispatch;
+mod embed;
 mod encode_file;
+mod encode_file_with_metadata;
 mod encode_writer;
+mod encode_writer_with_metadata;
 mod error;
 mod fit;
 mod format;
 mod format_from_bytes;
 mod icc;
 mod info;
+mod metadata;
 mod options;
 mod probe_bytes;
 mod probe_file;
 #[cfg(feature = "image-raw")]
 mod raw;
+mod read_metadata_bytes;
+mod read_metadata_file;
 mod rotate;
+mod tiff_ifd;
 mod transform;
 
 pub use decode_bytes::decode_bytes;
 pub use decode_bytes_with_format::decode_bytes_with_format;
 pub use decode_file::decode_file;
 pub use encode_file::encode_file;
+pub use encode_file_with_metadata::encode_file_with_metadata;
 pub use encode_writer::encode_writer;
+pub use encode_writer_with_metadata::encode_writer_with_metadata;
 pub use error::{ImageError, Result};
 pub use fit::fit;
 pub use format::ImageFormat;
 pub use format_from_bytes::format_from_bytes;
 pub use info::ImageInfo;
+pub use metadata::{Metadata, MetadataKind};
 pub use options::{Chroma, EncodeOptions, PngCompression, PngFilter, Preset};
 pub use probe_bytes::probe_bytes;
 pub use probe_file::probe_file;
@@ -105,6 +119,8 @@ pub use probe_file::probe_file;
 pub use raw::{
     RawFormat, RawImageInfo, decode_raw_bytes, decode_raw_file, is_raw_bytes, probe_raw_bytes, probe_raw_file,
 };
+pub use read_metadata_bytes::read_metadata_bytes;
+pub use read_metadata_file::read_metadata_file;
 pub use rotate::rotate;
 pub use transform::transform;
 

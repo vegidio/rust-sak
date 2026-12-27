@@ -14,9 +14,9 @@ use super::ImageFormat;
 pub struct ImageInfo {
     /// The detected image format.
     pub format: ImageFormat,
-    /// Image width in pixels.
+    /// Image width in pixels, after the orientation the file records: the width the image decodes to.
     pub width: u32,
-    /// Image height in pixels.
+    /// Image height in pixels, after the orientation the file records: the height the image decodes to.
     pub height: u32,
     /// The pixel color type (channel layout and sample size), as the [`image`](::image) crate reports it.
     pub color_type: ::image::ColorType,

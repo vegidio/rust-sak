@@ -49,14 +49,14 @@ dbg_macro = "warn"
 workspace = true
 
 [dependencies]
-avif = { package = "avif-rs", version = "26.10.3", optional = true }
+avif = { package = "avif-rs", version = "26.12.0", optional = true }
 cap-std = { version = "4.0.3", optional = true }
 # Runs ONNX Runtime's telemetry opt-out under `ai` before `main`, while no other thread can read the environment.
 ctor = { version = "1", optional = true }
 dirs = { version = "7.0", optional = true }
 enough = { version = "0.4", default-features = false, optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
-heif = { package = "heif-rs", version = "26.10.3", optional = true }
+heif = { package = "heif-rs", version = "26.12.0", optional = true }
 hex = { version = "0.4.3", optional = true }
 hmac = { version = "0.13.0", optional = true }
 # Only to rebuild a `reqwest::Response` around a body read under `max_body_bytes`; already in the tree through `reqwest`.
@@ -120,7 +120,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash3_64", "alloc"], optional = true }
 uuid = { version = "1.26.0", default-features = false, features = ["v4"], optional = true }
 walkdir = { version = "2.5", optional = true }
-webp = { package = "webp-rs", version = "26.10.3", optional = true }
+webp = { package = "webp-rs", version = "26.12.0", optional = true }
 zenpixels = { version = "0.2", default-features = false, optional = true }
 zenraw = { version = "0.2", default-features = false, features = ["rawler", "rawloader"], optional = true }
 zip = { version = "9", default-features = false, features = [

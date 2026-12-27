@@ -23,8 +23,9 @@ image = { version = "0.25", default-features = false }
 use rust_sak::image::{
     decode_file, decode_bytes, decode_bytes_with_format, format_from_bytes,
     probe_file, probe_bytes,
-    encode_file, encode_writer,
-    ImageFormat, ImageInfo, EncodeOptions, PngCompression, PngFilter, Preset, Chroma,
+    read_metadata_file, read_metadata_bytes,
+    encode_file, encode_writer, encode_file_with_metadata, encode_writer_with_metadata,
+    ImageFormat, ImageInfo, Metadata, MetadataKind, EncodeOptions, PngCompression, PngFilter, Preset, Chroma,
     ImageError, Result,
 };
 ```
@@ -51,6 +52,19 @@ and `fit` are pure pixel arithmetic with nothing to fail, so they return their p
 | `format_from_bytes` | `fn format_from_bytes(bytes: &[u8]) -> Result<ImageFormat>`  | Sniffs the format from magic bytes **without decoding pixels**. `UnrecognizedFormat` if no match.                         |
 | `probe_bytes`       | `fn probe_bytes(bytes: &[u8]) -> Result<ImageInfo>`          | Reads metadata (dimensions, color type, bit depth, color profile) from the header; format guessed from **magic bytes**. No pixel decode. |
 | `probe_file`        | `fn probe_file(path: impl AsRef<Path>) -> Result<ImageInfo>` | Same, for a file; format from the **extension**. Reads the file bytes but never decodes pixels.                           |
+
+Every decode returns the picture **upright**: an orientation recorded in the file is applied to the pixels, and the probes report the size that results.
+
+> **Changed after 26.12.0:** AVIF and WebP used to be the exceptions, decoded and probed as stored. A file of either format that records an orientation now comes back turned.
+
+### Reading metadata (no decode)
+
+| Function              | Signature                                                           | What it does                                                                     |
+|-----------------------|---------------------------------------------------------------------|----------------------------------------------------------------------------------|
+| `read_metadata_file`  | `fn read_metadata_file(path: impl AsRef<Path>) -> Result<Metadata>` | Reads the EXIF, ICC and XMP blocks; format from the **extension**.               |
+| `read_metadata_bytes` | `fn read_metadata_bytes(bytes: &[u8]) -> Result<Metadata>`          | Same, for in-memory bytes; format guessed from the **magic bytes**.              |
+
+See [Metadata](#metadata-exif-icc-xmp) for what comes back and how to write it.
 
 ### Transforming
 
@@ -105,8 +119,10 @@ and `fit` are the pieces that were missing.
 |-----------------|--------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------|
 | `encode_file`   | `fn encode_file(image: &DynamicImage, path: impl AsRef<Path>, options: Option<EncodeOptions>) -> Result<()>`                         | Encodes and writes to `path`; format chosen from the **extension**. |
 | `encode_writer` | `fn encode_writer(image: &DynamicImage, writer: &mut impl Write, format: ImageFormat, options: Option<EncodeOptions>) -> Result<()>` | Encodes to any `Write` sink with an **explicit** format.            |
+| `encode_file_with_metadata` | `fn encode_file_with_metadata(image: &DynamicImage, path: impl AsRef<Path>, options: Option<EncodeOptions>, metadata: &Metadata) -> Result<()>` | `encode_file`, with metadata written into the file. |
+| `encode_writer_with_metadata` | `fn encode_writer_with_metadata(image: &DynamicImage, writer: &mut impl Write, format: ImageFormat, options: Option<EncodeOptions>, metadata: &Metadata) -> Result<()>` | `encode_writer`, with metadata written into the image. |
 
-For both encoders, pass `options: None` to use the format's defaults. A `Some(_)` whose variant targets a **different** format than the destination yields `ImageError::FormatMismatch`.
+For every encoder, pass `options: None` to use the format's defaults. A `Some(_)` whose variant targets a **different** format than the destination yields `ImageError::FormatMismatch`.
 
 #### Every format writes every picture
 
@@ -119,6 +135,57 @@ The conversion loses as little as the destination forces:
 - **Grayscale** is expanded to colour only where the format has no grayscale representation (`gif`).
 
 A picture the target already accepts is **not** converted — it is handed to the codec as it stands, so a lossless format writes it byte for byte. This matters most for RAW, which always develops to 16-bit: a `.nef` exported as PNG or TIFF keeps its depth, and the same file exported as WebP or JPEG comes back 8-bit.
+
+## Metadata (EXIF, ICC, XMP)
+
+A `DynamicImage` is only pixels, so `decode_*` and `encode_*` on their own lose the capture date, the GPS position and the color profile. Read them separately and pass them on:
+
+```rust,no_run
+use rust_sak::image::{decode_file, encode_file_with_metadata, read_metadata_file};
+
+let image = decode_file("photo.heic")?;
+let metadata = read_metadata_file("photo.heic")?;
+encode_file_with_metadata(&image, "photo.jpg", None, &metadata)?;
+# Ok::<(), rust_sak::image::ImageError>(())
+```
+
+`Metadata` holds the raw bytes of each kind as a public `Option<Vec<u8>>`, and can be built from nothing with `with_exif`, `with_icc` and `with_xmp`. The blocks are not interpreted here; a crate such as [`kamadak-exif`](https://crates.io/crates/kamadak-exif) parses the EXIF one.
+
+| Kind | BMP | GIF | JPEG | PNG | TIFF | AVIF | HEIF | WebP |
+|------|-----|-----|------|-----|------|------|------|------|
+| EXIF | –   | –   | ✓    | ✓   | ✓    | ✓    | ✓    | ✓    |
+| ICC  | ✓   | ✓   | ✓    | ✓   | ✓    | ✓    | ✓    | ✓    |
+| XMP  | –   | ✓   | ✓    | ✓   | ✓    | ✓    | ✓    | ✓    |
+
+**Nothing is dropped silently.** Writing a kind the format cannot store is `ImageError::UnsupportedMetadata`. To accept the loss, say so with `metadata.retain_supported(format)`; to ask first, use `format.supports_metadata(kind)`.
+
+### Reading
+
+What comes back describes the pixels `decode_*` returns, so the two can be written out together:
+
+- **The EXIF orientation is reset to normal**, because the decode has applied it. Otherwise every viewer would turn the picture a second time. An orientation repeated inside the XMP is left as it is.
+- **A profile for other pixels is left out**: a CMYK JPEG decodes to RGB, which its profile does not describe. `ImageInfo::color_profile` still names it.
+- **EXIF starts at its TIFF header**, without the `Exif\0\0` that JPEG puts in front.
+
+### Writing
+
+Metadata is checked before anything is written, so when it is refused an existing file is untouched. `ImageError::InvalidMetadata` says what is wrong:
+
+- **EXIF** must start with a TIFF header (a leading `Exif\0\0` is accepted). For TIFF its tags must be readable as well.
+- **ICC** must fit the pixels as written, which are never converted. That is an RGB profile, except that a grayscale picture takes a grayscale one in PNG (which allows no other), JPEG and TIFF. The other formats store grayscale as color.
+- **XMP** must be UTF-8 text for PNG and GIF.
+- **JPEG** holds at most 65,527 bytes of EXIF and 65,504 of XMP.
+
+### Limits
+
+- **TIFF has no EXIF block**: it keeps the same tags among its own. They are collected into a block when reading and merged when writing, so every tag survives but the bytes differ. The thumbnail in the block is dropped, and maker notes that refer to absolute positions (Canon's do) may no longer resolve. A picture's TIFF also always records a resolution, which is read back even if none was given.
+- BigTIFF files give ICC and XMP, not EXIF.
+- JPEG's extended XMP, the part of a packet past 64 KB, is neither read nor written.
+- PNG metadata stored after the pixels is not found.
+- A BMP with a profile is valid but unusual, and **macOS (Preview, `sips`) does not open one**. Clear `metadata.icc` when a BMP has to open everywhere.
+- In AVIF and HEIF the orientation that counts is the container's own, which this module writes to match the EXIF. A file whose EXIF alone records one, as `exiftool` leaves it, is not turned.
+- AVIF and HEIF can describe their colors with `nclx` codes instead of a profile. Those are not returned as ICC, and not carried over.
+- Metadata can only be written along with the pixels; there is no editing a file in place.
 
 ## RAW decoding (`image-raw`)
 
@@ -147,6 +214,8 @@ The functions below stay as the **narrow** forms, for a caller that wants anythi
 
 **Decoding always yields `DynamicImage::ImageRgb16`** — 16 bits per channel, sRGB. The decoder runs its full pipeline to get there: black/white-level normalisation, demosaic, white balance, the camera's colour matrix, tone curve and sRGB gamma, then the crop and EXIF orientation the camera recorded. Sixteen bits are kept rather than narrowed to eight because a RAW file exists precisely because the sensor recorded more than eight.
 
+`read_metadata_file` reads EXIF and XMP from RAW too, as long as the container is a TIFF (NEF, CR2, ARW, DNG, PEF and others). The rest (CR3, RAF, ORF, RW2) give `ImageError::RawMetadataUnsupported`. There is never an ICC profile, because the developed picture is sRGB.
+
 ### Three things worth knowing
 
 - **The extension is what distinguishes RAW formats, not the content.** Nearly every RAW format is a TIFF container, so a NEF, an ARW, a CR2 and a PEF all open with the same four bytes. `RawFormat::from_magic` therefore resolves only the containers that identify themselves (DNG, CR3, RAF, RW2, ORF) and returns `None` for the rest rather than guessing, and `is_raw_bytes` cannot tell an ordinary `.tiff` photograph from a NEF. **Route on the file extension**, not on content, or a genuine TIFF ends up in the RAW decoder.
@@ -174,6 +243,7 @@ The functions below stay as the **narrow** forms, for a caller that wants anythi
 - `ImageFormat::ALL: [ImageFormat; 8]` — every format, in declaration order.
 - `ImageFormat::extension(self) -> &'static str` — canonical lowercase extension.
 - `ImageFormat::extensions(self) -> &'static [&'static str]` — every lowercase extension that selects the format, canonical first (`jpg`, `jpeg` · `tiff`, `tif` · `heif`, `heic`; the others have one).
+- `ImageFormat::supports_metadata(self, MetadataKind) -> bool` — whether the format can store that kind; see [Metadata](#metadata-exif-icc-xmp).
 - `ImageFormat::name(self) -> &'static str` — the display name: `BMP`, `GIF`, `JPEG`, `PNG`, `TIFF`, `AVIF`, `HEIF` or `WebP`.
 
 ### `ImageInfo`
@@ -191,17 +261,17 @@ pub struct ImageInfo {
 }
 ```
 
-`width` and `height` are the size the image decodes to. For BMP, GIF, JPEG, PNG and TIFF that is after the EXIF orientation, which the decoders apply: a portrait photograph stored on its side is reported upright.
+`width` and `height` are the size the image decodes to, after the orientation the file records: a portrait photograph stored on its side is reported upright.
 
 `bit_depth` carries the true per-channel depth — important for high-bit-depth AVIF/HEIF (10/12-bit), which `color_type` alone cannot tell apart from 16-bit.
 
 `color_profile` names the profile the file declares, read from the header like everything else here:
 
-- **An embedded ICC profile** (JPEG `APP2`, PNG `iCCP`, TIFF tag 34675, WebP `ICCP`, AVIF/HEIF `colr` of type `prof`/`rICC`) gives the profile's own description, as its author wrote it — `Display P3`, `sRGB IEC61966-2.1` — trimmed and capped at 64 characters.
+- **An embedded ICC profile** (JPEG `APP2`, PNG `iCCP`, TIFF tag 34675, GIF `ICCRGBG1012`, a BMP V5 header, WebP `ICCP`, AVIF/HEIF `colr` of type `prof`/`rICC`) gives the profile's own description, as its author wrote it — `Display P3`, `sRGB IEC61966-2.1` — trimmed and capped at 64 characters.
 - **A coded color description** (AVIF/HEIF `colr` of type `nclx`, with no ICC profile beside it) is named from a fixed table: `sRGB` (BT.709 primaries, sRGB transfer), `Display P3` (P3-D65, sRGB transfer), `Rec. 2020` (BT.2020, an SDR transfer), `Rec. 2100 PQ` and `Rec. 2100 HLG`.
 - **Otherwise `None`:** no profile, an `nclx` combination outside the table, or an ICC profile with no readable description. Nothing is guessed.
 
-For AVIF, HEIF and WebP the profile is read from the container's boxes and chunks, since the codecs do not report it. A profile that lies past the 64 KiB prefix `probe_file` starts with makes it re-read the file whole, as a header that does not fit already did.
+For AVIF, HEIF and WebP the profile is read from the container's boxes and chunks, since the codecs would need the whole file for it. A profile that lies past the 64 KiB prefix `probe_file` starts with makes it re-read the file whole, as a header that does not fit already did.
 
 > **Changed in 26.10.2:** `ImageInfo` gained the public `color_profile` field and is no longer `Copy` (it is still `Clone`). Code that builds an `ImageInfo` with a struct literal must add the field, and code that copied one implicitly must `.clone()` it.
 
@@ -226,12 +296,13 @@ Supporting enums:
 
 ### `ImageError` / `Result<T>`
 
-With `image-raw` on, two further variants appear: `Raw(zenraw::RawError)` for a decode or probe that failed, and `NotRaw` for bytes that are recognisable and are not RAW.
+With `image-raw` on, three further variants appear: `Raw(zenraw::RawError)` for a decode or probe that failed, `NotRaw` for bytes that are recognisable and are not RAW, and `RawMetadataUnsupported` for a RAW container whose metadata is not read.
 
 `Result<T>` is an alias for `std::result::Result<T, ImageError>`. `ImageError` variants:
 
 - Codec wrappers: `Image(image::ImageError)`, `Io(std::io::Error)`, `Webp(..)`, `Avif(..)`, `Heif(..)` (each with a `From` impl).
 - Dispatch errors: `UnknownExtension`, `UnrecognizedFormat`, `FormatMismatch { expected, options }`.
+- Metadata errors: `UnsupportedMetadata { format, kind }`, `InvalidMetadata { kind, reason }`.
 
 Implements `Display` and `std::error::Error`.
 

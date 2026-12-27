@@ -1,10 +1,10 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::ImageFormat;
 use super::container;
-use super::dispatch::{probe_codec, probe_native, probe_with_format};
+use super::dispatch::{self, probe_codec, probe_native, probe_with_format};
 use super::error::{ImageError, Result};
 use super::info::ImageInfo;
 
@@ -60,6 +60,12 @@ pub fn probe_file(path: impl AsRef<Path>) -> Result<ImageInfo> {
     let is_whole_file = (prefix.len() as u64) < HEADER_PREFIX;
     match probe_codec(&prefix, format) {
         Ok(mut info) => {
+            if format == ImageFormat::WebP {
+                // Usually after the pixels, and so past the prefix. The search seeks from chunk to chunk, and leaves the
+                // file wherever it stopped.
+                dispatch::orient(&mut info, container::webp_orientation(&mut file));
+                file.seek(SeekFrom::Start(prefix.len() as u64))?;
+            }
             info.color_profile = match container::color_profile(&prefix, format) {
                 Ok(profile) => profile,
                 Err(_) if is_whole_file => None,

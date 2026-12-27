@@ -5,12 +5,15 @@ use std::sync::{Mutex, PoisonError};
 use ::image::codecs::jpeg::JpegEncoder;
 use ::image::codecs::png::PngEncoder;
 use ::image::metadata::Orientation;
-use ::image::{DynamicImage, ImageDecoder, ImageReader};
+use ::image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, ImageResult};
 
 use super::container;
+use super::embed::{self, InsertAt};
 use super::error::{ImageError, Result};
 use super::icc;
 use super::info::ImageInfo;
+use super::metadata::{CheckedMetadata, Metadata, StoredMetadata};
+use super::tiff_ifd;
 use super::{EncodeOptions, ImageFormat};
 
 /// What a decode should be routed to: one of the formats [`ImageFormat`] names, or camera RAW.
@@ -81,27 +84,115 @@ pub(super) fn decode_any(bytes: &[u8], format: DecodeFormat) -> Result<DynamicIm
 /// Decodes `bytes` known to be in `format`, routing native formats through the `image` crate and `avif`/`heif`/`webp`
 /// through their dedicated codecs. Shared by every decode entry point.
 ///
-/// A native image comes back **upright**: the EXIF orientation a camera or phone records is applied, so a portrait
-/// photo is not returned on its side. That matches the RAW path, which has always applied it.
+/// Every image comes back **upright**: the orientation a camera or phone records is applied, so a portrait photo is not
+/// returned on its side. That matches the RAW path, which has always applied it.
 pub(super) fn decode_with_format(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage> {
+    let reader = Cursor::new(bytes);
     match format {
-        ImageFormat::Avif => Ok(::avif::decode(bytes)?),
-        ImageFormat::Heif => Ok(::heif::decode(bytes)?),
-        ImageFormat::WebP => Ok(::webp::decode(bytes)?),
-        native => {
-            let image_format = native
-                .to_image_format()
-                .expect("native formats map to image::ImageFormat");
-            // Through a decoder rather than `load_from_memory_with_format`, which is the only way to reach the
-            // orientation. `into_decoder` applies the same default allocation limits the one-call form did.
-            let mut decoder = ImageReader::with_format(Cursor::new(bytes), image_format).into_decoder()?;
-            let orientation = decoder.orientation()?;
-            let mut image = DynamicImage::from_decoder(decoder)?;
-            image.apply_orientation(orientation);
-
+        ImageFormat::Avif => Ok(::avif::AvifDecoder::new(reader)
+            .and_then(decode_upright)
+            .map_err(::avif::AvifError::from)?),
+        ImageFormat::Heif => Ok(::heif::HeifDecoder::new(reader)
+            .and_then(decode_upright)
+            .map_err(::heif::HeifError::from)?),
+        ImageFormat::WebP => {
+            let mut image = ::webp::decode(bytes)?;
+            image.apply_orientation(container::webp_orientation(&mut Cursor::new(bytes)));
             Ok(image)
         }
+        // Through a decoder rather than `load_from_memory_with_format`, which is the only way to reach the
+        // orientation. `into_decoder` applies the same default allocation limits the one-call form did.
+        native => Ok(decode_upright(native_decoder(reader, native)?)?),
     }
+}
+
+/// Decodes the pixels and turns them the way the file says to display them. HEIF's decoder has done that already and
+/// reports no orientation. One that fails to read is taken as none, as in the probes.
+fn decode_upright(mut decoder: impl ImageDecoder) -> ImageResult<DynamicImage> {
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// The `image` crate's decoder for a native format, with only the header read.
+///
+/// # Panics
+///
+/// If `format` is one of the formats with a dedicated codec (`avif`/`heif`/`webp`), which have no decoder there.
+fn native_decoder<'a>(reader: impl BufRead + Seek + 'a, format: ImageFormat) -> Result<impl ImageDecoder + 'a> {
+    let image_format = format
+        .to_image_format()
+        .expect("native formats map to image::ImageFormat");
+    Ok(ImageReader::with_format(reader, image_format).into_decoder()?)
+}
+
+/// Reads the metadata of the image in `reader` without decoding its pixels. The one path for every format, RAW
+/// included. JPEG and the dedicated codecs read all of `reader`; the rest read only what they need.
+pub(super) fn read_metadata_any(mut reader: impl BufRead + Seek, format: DecodeFormat) -> Result<Metadata> {
+    match format {
+        #[cfg(feature = "image-raw")]
+        DecodeFormat::Raw => super::raw::dispatch::read_raw_metadata(&mut reader),
+        DecodeFormat::Image(ImageFormat::Avif) => Ok(::avif::AvifDecoder::new(reader)
+            .and_then(stored_metadata)
+            .map_err(::avif::AvifError::from)?),
+        DecodeFormat::Image(ImageFormat::Heif) => Ok(::heif::HeifDecoder::new(reader)
+            .and_then(stored_metadata)
+            .map_err(::heif::HeifError::from)?),
+        DecodeFormat::Image(ImageFormat::WebP) => Ok(::webp::WebpDecoder::new(reader)
+            .and_then(stored_metadata)
+            .map_err(::webp::WebpError::from)?),
+        DecodeFormat::Image(native) => {
+            let stored = read_beside_decoder(&mut reader, native)?;
+            let mut decoder = native_decoder(reader, native)?;
+            let stored = match stored {
+                Some(stored) => stored,
+                None => StoredMetadata::from_decoder(&mut decoder)?,
+            };
+            Ok(Metadata::from_stored(stored, !decoder.color_type().has_color()))
+        }
+    }
+}
+
+/// Reads the metadata of the native formats whose `image` crate decoder misses some, and rewinds `reader` for that
+/// decoder. `None` leaves the decoder to be asked, which is the answer for every other format.
+///
+/// TIFF keeps EXIF among its own tags, which the decoder does not collect, and the decoder fails on a profile stored
+/// with the field type the ICC specification prescribes. Of a BMP it reports nothing.
+fn read_beside_decoder(
+    reader: &mut (impl BufRead + Seek),
+    format: ImageFormat,
+) -> std::io::Result<Option<StoredMetadata>> {
+    let stored = match format {
+        ImageFormat::Tiff => tiff_ifd::read(reader)?,
+        ImageFormat::Bmp => embed::bmp_icc(reader)?.map(|icc| StoredMetadata {
+            icc: Some(icc),
+            ..StoredMetadata::default()
+        }),
+        _ => return Ok(None),
+    };
+    reader.rewind()?;
+    Ok(stored)
+}
+
+/// [`read_beside_decoder`] for the ICC profile alone, which is all a probe reports: the outer `None` leaves the decoder
+/// to be asked.
+fn read_icc_beside_decoder(
+    reader: &mut (impl BufRead + Seek),
+    format: ImageFormat,
+) -> std::io::Result<Option<Option<Vec<u8>>>> {
+    let icc = match format {
+        ImageFormat::Tiff => tiff_ifd::read_icc(reader)?,
+        ImageFormat::Bmp => Some(embed::bmp_icc(reader)?),
+        _ => return Ok(None),
+    };
+    reader.rewind()?;
+    Ok(icc)
+}
+
+fn stored_metadata(mut decoder: impl ImageDecoder) -> ImageResult<Metadata> {
+    let stored = StoredMetadata::from_decoder(&mut decoder)?;
+    Ok(Metadata::from_stored(stored, !decoder.color_type().has_color()))
 }
 
 /// Reads `bytes` known to be in `format` and returns its header metadata **without decoding the pixels**,
@@ -109,6 +200,9 @@ pub(super) fn decode_with_format(bytes: &[u8], format: ImageFormat) -> Result<Dy
 /// dedicated crates' `probe` helpers. Shared by every probe entry point.
 pub(super) fn probe_with_format(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo> {
     let mut info = probe_codec(bytes, format)?;
+    if format == ImageFormat::WebP {
+        orient(&mut info, container::webp_orientation(&mut Cursor::new(bytes)));
+    }
     // `bytes` is taken to be the whole file, so running out of it means there is no profile to find.
     if let Ok(Some(profile)) = container::color_profile(bytes, format) {
         info.color_profile = Some(profile);
@@ -116,13 +210,16 @@ pub(super) fn probe_with_format(bytes: &[u8], format: ImageFormat) -> Result<Ima
     Ok(info)
 }
 
-/// [`probe_with_format`] without reading the `avif`/`heif`/`webp` color profile, which lives in the container rather
-/// than the codec's header and so is left `None` for the caller to fill in from [`container::color_profile`].
+/// [`probe_with_format`] from what may be only the start of a file, without the two things that can lie further in: the
+/// `avif`/`heif`/`webp` color profile, left `None` for the caller to fill in from [`container::color_profile`], and the
+/// WebP orientation, for the caller to apply from [`container::webp_orientation`].
 pub(super) fn probe_codec(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo> {
     let (width, height, color_type, bit_depth) = match format {
         ImageFormat::Avif => {
-            let info = ::avif::probe(bytes)?;
-            (info.width, info.height, info.color_type, avif_bit_depth(info.bit_depth))
+            let mut decoder = ::avif::AvifDecoder::new(Cursor::new(bytes)).map_err(::avif::AvifError::from)?;
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            let (width, height) = upright_size(decoder.dimensions(), orientation);
+            (width, height, decoder.color_type(), avif_bit_depth(decoder.bit_depth()))
         }
         ImageFormat::Heif => {
             let info = ::heif::probe(bytes)?;
@@ -156,31 +253,22 @@ pub(super) fn probe_codec(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo
 ///
 /// If `format` is one of the formats with a dedicated codec (`avif`/`heif`/`webp`), which have no `image` crate
 /// decoder to read from.
-pub(super) fn probe_native(reader: impl BufRead + Seek, format: ImageFormat) -> Result<ImageInfo> {
-    let image_format = format
-        .to_image_format()
-        .expect("native formats map to image::ImageFormat");
-    // `into_decoder` parses the header only; `read_image` (never called here) is what decodes pixels.
-    let mut decoder = ImageReader::with_format(reader, image_format).into_decoder()?;
+pub(super) fn probe_native(mut reader: impl BufRead + Seek, format: ImageFormat) -> Result<ImageInfo> {
+    let stored_icc = read_icc_beside_decoder(&mut reader, format)?;
+    let mut decoder = native_decoder(reader, format)?;
 
-    // The size the decode hands back, which is after the EXIF orientation: a frame stored on its side is reported
-    // upright, as `decode_with_format` returns it. An orientation that fails to read is taken as none.
-    let (mut width, mut height) = decoder.dimensions();
-    if matches!(
-        decoder.orientation(),
-        Ok(Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH)
-    ) {
-        std::mem::swap(&mut width, &mut height);
-    }
+    // An orientation that fails to read is taken as none.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let (width, height) = upright_size(decoder.dimensions(), orientation);
     let color_type = decoder.color_type();
     let bit_depth = (color_type.bits_per_pixel() / color_type.channel_count() as u16) as u8;
     // Every native decoder has the profile in hand once the header is parsed (JPEG `APP2`, PNG `iCCP`, TIFF tag
     // 34675). A profile that fails to read is reported as no profile: it is a label, not the image.
-    let color_profile = decoder
-        .icc_profile()
-        .ok()
-        .flatten()
-        .and_then(|profile| icc::description(&profile));
+    let color_profile = match stored_icc {
+        Some(icc) => icc,
+        None => decoder.icc_profile().ok().flatten(),
+    };
+    let color_profile = color_profile.and_then(|profile| icc::description(&profile));
 
     Ok(ImageInfo {
         format,
@@ -190,6 +278,22 @@ pub(super) fn probe_native(reader: impl BufRead + Seek, format: ImageFormat) -> 
         bit_depth,
         color_profile,
     })
+}
+
+/// The size of a `width` by `height` frame once turned the way `orientation` says, which is the size a decode hands
+/// back: a frame stored on its side is reported upright.
+fn upright_size((width, height): (u32, u32), orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH => {
+            (height, width)
+        }
+        _ => (width, height),
+    }
+}
+
+/// Applies `orientation` to the size in `info`.
+pub(super) fn orient(info: &mut ImageInfo, orientation: Orientation) {
+    (info.width, info.height) = upright_size((info.width, info.height), orientation);
 }
 
 /// Maps the `avif` crate's bit-depth enum to bits per channel. Both enums are `#[non_exhaustive]`, so the
@@ -287,6 +391,19 @@ pub(super) fn make_compatible(image: &DynamicImage, format: ImageFormat) -> Opti
     }
 }
 
+/// Whether a picture of the given `color` ends up in a `format` file as grayscale, once [`make_compatible`] and the
+/// encoder are done with it. This decides which ICC profiles fit, so it has to follow what those two do.
+pub(super) fn writes_grayscale(color: ColorType, format: ImageFormat) -> bool {
+    !color.has_color()
+        && match format {
+            ImageFormat::Jpeg | ImageFormat::Png => true,
+            // Grayscale with alpha is converted to RGBA above.
+            ImageFormat::Tiff => !color.has_alpha(),
+            // These store grayscale as color.
+            ImageFormat::Bmp | ImageFormat::Gif | ImageFormat::Avif | ImageFormat::Heif | ImageFormat::WebP => false,
+        }
+}
+
 /// Serializes AVIF encodes against each other.
 ///
 /// The bundled SVT-AV1 encoder keeps per-encode global state, so two concurrent encodes with *different* options can
@@ -305,7 +422,15 @@ static AVIF_ENCODE: Mutex<()> = Mutex::new(());
 /// they are produced rather than being accumulated first. The three that go through
 /// [`DynamicImage::write_to`](::image::DynamicImage::write_to) need `Write + Seek`, so they are the only ones that
 /// buffer, into a `Cursor` of their own — which keeps that requirement from reaching the caller's sink.
-pub(super) fn encode_into<W: Write>(image: &DynamicImage, options: EncodeOptions, writer: &mut W) -> Result<()> {
+pub(super) fn encode_into<W: Write>(
+    image: &DynamicImage,
+    options: EncodeOptions,
+    metadata: CheckedMetadata<'_>,
+    writer: &mut W,
+) -> Result<()> {
+    let CheckedMetadata { exif, icc, xmp } = metadata;
+    let owned = |block: Option<&[u8]>| block.map(<[u8]>::to_vec).unwrap_or_default();
+
     // Ahead of the `match`, so no codec below is reachable without it. See [`make_compatible`] for what it converts.
     let converted = make_compatible(image, options.format());
     let image = converted.as_ref().unwrap_or(image);
@@ -323,20 +448,44 @@ pub(super) fn encode_into<W: Write>(image: &DynamicImage, options: EncodeOptions
 
             let mut seekable = Cursor::new(Vec::new());
             image.write_to(&mut seekable, format)?;
-            writer.write_all(&seekable.into_inner())?;
+            let mut encoded = seekable.into_inner();
+            match options {
+                EncodeOptions::Bmp => {
+                    if let Some(icc) = icc {
+                        embed::embed_in_bmp(&mut encoded, icc)?;
+                    }
+                }
+                EncodeOptions::Gif => embed::embed_in_gif(&mut encoded, icc, xmp),
+                _ if exif.is_some() || icc.is_some() || xmp.is_some() => {
+                    tiff_ifd::embed(&mut encoded, exif, icc, xmp)?;
+                }
+                _ => {}
+            }
+            writer.write_all(&encoded)?;
         }
         EncodeOptions::Jpeg { quality } => {
-            image.write_with_encoder(JpegEncoder::new_with_quality(writer, quality))?;
+            let xmp = xmp.map(embed::jpeg_xmp_segment);
+            let writer = InsertAt::new(writer, embed::jpeg_xmp_position(exif), xmp.as_deref());
+            let encoder = JpegEncoder::new_with_quality(writer, quality);
+            image.write_with_encoder(with_exif_and_icc(encoder, exif, icc)?)?;
         }
         EncodeOptions::Png { compression, filter } => {
-            image.write_with_encoder(PngEncoder::new_with_quality(writer, compression.into(), filter.into()))?;
+            let xmp = xmp.map(embed::png_xmp_chunk);
+            let writer = InsertAt::new(writer, embed::PNG_XMP_POSITION, xmp.as_deref());
+            let encoder = PngEncoder::new_with_quality(writer, compression.into(), filter.into());
+            image.write_with_encoder(with_exif_and_icc(encoder, exif, icc)?)?;
         }
         EncodeOptions::Avif {
             quality,
             speed,
             threads,
         } => {
-            let mut encoder = ::avif::AvifEncoder::new(writer).with_quality(quality).with_speed(speed);
+            let mut encoder = ::avif::AvifEncoder::new(writer)
+                .with_quality(quality)
+                .with_speed(speed)
+                .with_exif(owned(exif))
+                .with_icc(owned(icc))
+                .with_xmp(owned(xmp));
             if let Some(threads) = threads {
                 encoder = encoder.with_threads(threads);
             }
@@ -353,7 +502,10 @@ pub(super) fn encode_into<W: Write>(image: &DynamicImage, options: EncodeOptions
             let encoder = ::heif::HeifEncoder::new(writer)
                 .with_quality(quality)
                 .with_preset(preset)
-                .with_chroma(chroma);
+                .with_chroma(chroma)
+                .with_exif(owned(exif))
+                .with_icc(owned(icc))
+                .with_xmp(owned(xmp));
             image.write_with_encoder(encoder)?;
         }
         EncodeOptions::WebP {
@@ -368,10 +520,28 @@ pub(super) fn encode_into<W: Write>(image: &DynamicImage, options: EncodeOptions
                 .with_quality_alpha(quality_alpha)
                 .with_compression(compression)
                 .with_lossless(lossless)
-                .with_threads(threads);
+                .with_threads(threads)
+                .with_exif(owned(exif))
+                .with_icc(owned(icc))
+                .with_xmp(owned(xmp));
             image.write_with_encoder(encoder)?;
         }
     }
 
     Ok(())
+}
+
+/// Hands the `image` crate's JPEG or PNG encoder the two kinds of metadata it takes.
+fn with_exif_and_icc<E: ImageEncoder>(mut encoder: E, exif: Option<&[u8]>, icc: Option<&[u8]>) -> Result<E> {
+    if let Some(exif) = exif {
+        encoder
+            .set_exif_metadata(exif.to_vec())
+            .map_err(::image::ImageError::Unsupported)?;
+    }
+    if let Some(icc) = icc {
+        encoder
+            .set_icc_profile(icc.to_vec())
+            .map_err(::image::ImageError::Unsupported)?;
+    }
+    Ok(encoder)
 }
