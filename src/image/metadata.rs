@@ -6,7 +6,7 @@ use ::image::{DynamicImage, ImageDecoder, ImageResult};
 use super::ImageFormat;
 use super::dispatch::writes_grayscale;
 use super::error::{ImageError, Result};
-use super::tiff_ifd;
+use super::{exif, jpeg, tiff_ifd, xmp};
 
 /// The marker JPEG puts in front of an EXIF block. Some tools copy it into other formats too.
 const EXIF_PREFIX: &[u8] = b"Exif\0\0";
@@ -14,13 +14,10 @@ const EXIF_PREFIX: &[u8] = b"Exif\0\0";
 /// The largest EXIF block a JPEG holds: one segment, less its length field and the `Exif\0\0` marker.
 const JPEG_MAX_EXIF: usize = 65_535 - 2 - EXIF_PREFIX.len();
 
-/// The largest XMP packet a JPEG holds in one segment, less its length field and the XMP namespace.
-const JPEG_MAX_XMP: usize = 65_535 - 2 - super::embed::JPEG_XMP_NAMESPACE.len();
-
 /// The largest ICC profile a JPEG holds: 255 numbered segments.
 const JPEG_MAX_ICC: usize = 255 * (65_535 - 2 - 14);
 
-/// One of the three kinds of metadata an image file can carry beside its pixels.
+/// One of the four kinds of metadata an image file can carry beside its pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetadataKind {
     /// Camera and capture details: make, model, dates, exposure, GPS position.
@@ -29,11 +26,18 @@ pub enum MetadataKind {
     Icc,
     /// Adobe's XML metadata: titles, ratings, keywords, edit history.
     Xmp,
+    /// The older form of titles, keywords and credits, which news and stock photo software still goes by.
+    Iptc,
 }
 
 impl MetadataKind {
     /// Every kind, in declaration order.
-    pub const ALL: [MetadataKind; 3] = [MetadataKind::Exif, MetadataKind::Icc, MetadataKind::Xmp];
+    pub const ALL: [MetadataKind; 4] = [
+        MetadataKind::Exif,
+        MetadataKind::Icc,
+        MetadataKind::Xmp,
+        MetadataKind::Iptc,
+    ];
 }
 
 impl fmt::Display for MetadataKind {
@@ -42,6 +46,7 @@ impl fmt::Display for MetadataKind {
             MetadataKind::Exif => "EXIF",
             MetadataKind::Icc => "ICC",
             MetadataKind::Xmp => "XMP",
+            MetadataKind::Iptc => "IPTC",
         })
     }
 }
@@ -49,17 +54,14 @@ impl fmt::Display for MetadataKind {
 impl ImageFormat {
     /// Whether a file of this format can store metadata of the given `kind`.
     ///
-    /// JPEG, PNG, TIFF, AVIF, HEIF and WebP store all three. GIF has no EXIF, and BMP has only the ICC profile.
+    /// JPEG and TIFF store all four. PNG, AVIF, HEIF and WebP have no IPTC, GIF has neither that nor EXIF, and BMP has
+    /// only the ICC profile.
     pub fn supports_metadata(self, kind: MetadataKind) -> bool {
         match self {
             ImageFormat::Bmp => kind == MetadataKind::Icc,
-            ImageFormat::Gif => kind != MetadataKind::Exif,
-            ImageFormat::Jpeg
-            | ImageFormat::Png
-            | ImageFormat::Tiff
-            | ImageFormat::Avif
-            | ImageFormat::Heif
-            | ImageFormat::WebP => true,
+            ImageFormat::Gif => matches!(kind, MetadataKind::Icc | MetadataKind::Xmp),
+            ImageFormat::Png | ImageFormat::Avif | ImageFormat::Heif | ImageFormat::WebP => kind != MetadataKind::Iptc,
+            ImageFormat::Jpeg | ImageFormat::Tiff => true,
         }
     }
 }
@@ -94,6 +96,9 @@ pub struct Metadata {
     pub icc: Option<Vec<u8>>,
     /// The XMP packet, as XML text.
     pub xmp: Option<Vec<u8>>,
+    /// The IPTC data: a series of IIM records, each starting with the byte `0x1C`. The Photoshop resources a JPEG wraps
+    /// it in are not included.
+    pub iptc: Option<Vec<u8>>,
 }
 
 impl Metadata {
@@ -120,6 +125,12 @@ impl Metadata {
         self
     }
 
+    /// Sets the IPTC data.
+    pub fn with_iptc(mut self, iptc: impl Into<Vec<u8>>) -> Self {
+        self.iptc = Some(iptc.into());
+        self
+    }
+
     /// Drops the kinds `format` [cannot store](ImageFormat::supports_metadata), so that encoding to it does not fail
     /// with [`ImageError::UnsupportedMetadata`].
     pub fn retain_supported(self, format: ImageFormat) -> Self {
@@ -128,6 +139,7 @@ impl Metadata {
             exif: keep(MetadataKind::Exif, self.exif),
             icc: keep(MetadataKind::Icc, self.icc),
             xmp: keep(MetadataKind::Xmp, self.xmp),
+            iptc: keep(MetadataKind::Iptc, self.iptc),
         }
     }
 
@@ -137,18 +149,28 @@ impl Metadata {
             MetadataKind::Exif => &self.exif,
             MetadataKind::Icc => &self.icc,
             MetadataKind::Xmp => &self.xmp,
+            MetadataKind::Iptc => &self.iptc,
         };
         block.as_deref().filter(|block| !block.is_empty())
     }
 
-    /// Turns blocks as a file stores them into ones that describe the pixels a decode returns: the EXIF orientation is
-    /// reset because the decode has applied it, and a profile for other pixels than those (a CMYK one, whose picture
-    /// comes back as RGB) is dropped. A block that is not what it claims to be is dropped as well.
+    /// Turns blocks as a file stores them into ones that describe the pixels a decode returns: the EXIF is updated for
+    /// the orientation the decode has applied, what the XMP says of other images in the file is removed, and a profile
+    /// for other pixels than those (a CMYK one, whose picture comes back as RGB) is dropped. A block that is not what it
+    /// claims to be is dropped as well.
     pub(super) fn from_stored(stored: StoredMetadata, grayscale: bool) -> Self {
-        let StoredMetadata { exif, icc, xmp } = stored;
+        let StoredMetadata {
+            exif,
+            icc,
+            xmp,
+            iptc,
+            turn,
+            size,
+        } = stored;
         let exif = exif.and_then(|exif| {
             let mut exif = strip_exif_prefix(&exif).to_vec();
-            let _ = Orientation::remove_from_exif_chunk(&mut exif);
+            let orientation = turn.unwrap_or_else(|| exif::orientation(&exif));
+            exif::turn_upright(&mut exif, orientation, size);
             has_tiff_header(&exif).then_some(exif)
         });
         let icc = icc.filter(|icc| match color_space(icc) {
@@ -160,7 +182,8 @@ impl Metadata {
         Self {
             exif,
             icc,
-            xmp: xmp.filter(|xmp| !xmp.is_empty()),
+            xmp: xmp.map(xmp::without_container).filter(|xmp| !xmp.is_empty()),
+            iptc: iptc.filter(|iptc| is_iptc(iptc)),
         }
     }
 
@@ -177,6 +200,7 @@ impl Metadata {
             exif: self.get(MetadataKind::Exif).map(strip_exif_prefix),
             icc: self.get(MetadataKind::Icc),
             xmp: self.get(MetadataKind::Xmp),
+            iptc: self.get(MetadataKind::Iptc),
         };
         if let Some(exif) = checked.exif {
             check_exif(exif, format)?;
@@ -186,6 +210,9 @@ impl Metadata {
         }
         if let Some(xmp) = checked.xmp {
             check_xmp(xmp, format)?;
+        }
+        if let Some(iptc) = checked.iptc {
+            check_iptc(iptc, format)?;
         }
         Ok(checked)
     }
@@ -200,6 +227,12 @@ pub(super) struct StoredMetadata {
     pub(super) icc: Option<Vec<u8>>,
     /// The XMP packet.
     pub(super) xmp: Option<Vec<u8>>,
+    /// The IPTC records.
+    pub(super) iptc: Option<Vec<u8>>,
+    /// The turn a decode applies, where that is not what the EXIF says.
+    pub(super) turn: Option<Orientation>,
+    /// The size of the picture before it is turned, where it is known.
+    pub(super) size: Option<(u32, u32)>,
 }
 
 impl StoredMetadata {
@@ -209,6 +242,8 @@ impl StoredMetadata {
             exif: decoder.exif_metadata()?,
             icc: decoder.icc_profile()?,
             xmp: decoder.xmp_metadata()?,
+            size: Some(decoder.dimensions()),
+            ..Self::default()
         })
     }
 }
@@ -219,6 +254,7 @@ pub(super) struct CheckedMetadata<'a> {
     pub(super) exif: Option<&'a [u8]>,
     pub(super) icc: Option<&'a [u8]>,
     pub(super) xmp: Option<&'a [u8]>,
+    pub(super) iptc: Option<&'a [u8]>,
 }
 
 fn check_exif(exif: &[u8], format: ImageFormat) -> Result<()> {
@@ -264,13 +300,28 @@ fn check_icc(icc: &[u8], image: &DynamicImage, format: ImageFormat) -> Result<()
 
 fn check_xmp(xmp: &[u8], format: ImageFormat) -> Result<()> {
     match format {
-        ImageFormat::Jpeg => check_size(MetadataKind::Xmp, xmp, JPEG_MAX_XMP),
+        // A longer one is split in two, where its structure allows that.
+        ImageFormat::Jpeg if jpeg::xmp_segments(xmp).is_none() => check_size(MetadataKind::Xmp, xmp, jpeg::MAX_XMP),
         // Both store it as text: PNG in a UTF-8 chunk, GIF in a block that a NUL would end early.
         ImageFormat::Png | ImageFormat::Gif if xmp.contains(&0) || std::str::from_utf8(xmp).is_err() => {
             Err(invalid(MetadataKind::Xmp, "it is not UTF-8 text"))
         }
         _ => Ok(()),
     }
+}
+
+fn check_iptc(iptc: &[u8], format: ImageFormat) -> Result<()> {
+    if !is_iptc(iptc) {
+        return Err(invalid(MetadataKind::Iptc, "it does not start with a record"));
+    }
+    match format {
+        ImageFormat::Jpeg => check_size(MetadataKind::Iptc, iptc, jpeg::MAX_IPTC),
+        _ => Ok(()),
+    }
+}
+
+fn is_iptc(iptc: &[u8]) -> bool {
+    iptc.first() == Some(&0x1C)
 }
 
 /// The `image` crate writes a JPEG segment's length without checking that it fits, so an oversized block would give a

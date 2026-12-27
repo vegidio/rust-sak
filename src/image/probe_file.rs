@@ -66,18 +66,20 @@ pub fn probe_file(path: impl AsRef<Path>) -> Result<ImageInfo> {
                 dispatch::orient(&mut info, container::webp_orientation(&mut file));
                 file.seek(SeekFrom::Start(prefix.len() as u64))?;
             }
-            info.color_profile = match container::color_profile(&prefix, format) {
-                Ok(profile) => profile,
-                Err(_) if is_whole_file => None,
+            let color = match container::color(&prefix, format) {
+                Ok(color) => color,
+                Err(_) if is_whole_file => container::Color::default(),
                 // The codec's header fits more often than the color profile does: a large `meta` box, or a WebP with
                 // a big EXIF chunk ahead of `ICCP`, can push the profile past the prefix even when the dimensions were
                 // found. Only the profile is read again, from the whole file.
                 Err(_) => {
                     let mut bytes = prefix;
                     read_rest_bounded(&mut file, &mut bytes)?;
-                    container::color_profile(&bytes, format).unwrap_or_default()
+                    container::color(&bytes, format).unwrap_or_default()
                 }
             };
+            info.color_profile = color.profile;
+            info.hdr = color.hdr;
             Ok(info)
         }
         Err(err) if is_whole_file => Err(err),

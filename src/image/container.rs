@@ -11,6 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use ::image::metadata::Orientation;
 
 use super::ImageFormat;
+use super::gain_map::Hdr;
 use super::icc::{self, read_u32};
 use super::metadata::strip_exif_prefix;
 
@@ -22,15 +23,31 @@ pub(super) struct Truncated;
 /// bytes that follow it.
 type Split<'a> = ([u8; 4], &'a [u8], &'a [u8]);
 
-/// Returns the name of the color profile the container in `bytes` declares, `Ok(None)` when it declares none (or one
-/// with no name), or [`Truncated`] when `bytes` ends before that could be decided.
+/// What a container declares about the color of its picture.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Color {
+    /// The name of the color profile, if there is one with a name.
+    pub(super) profile: Option<String>,
+    pub(super) hdr: Option<Hdr>,
+}
+
+impl Color {
+    fn from_icc(profile: &[u8]) -> Self {
+        Self {
+            profile: icc::description(profile),
+            hdr: icc::transfer(profile).and_then(Hdr::from_transfer),
+        }
+    }
+}
+
+/// Returns what the container in `bytes` declares, or [`Truncated`] when `bytes` ends before that could be decided.
 ///
-/// Native formats are not containers this reads; they give `Ok(None)`.
-pub(super) fn color_profile(bytes: &[u8], format: ImageFormat) -> Result<Option<String>, Truncated> {
+/// Native formats are not containers this reads; they declare nothing.
+pub(super) fn color(bytes: &[u8], format: ImageFormat) -> Result<Color, Truncated> {
     match format {
         ImageFormat::WebP => webp(bytes),
         ImageFormat::Avif | ImageFormat::Heif => isobmff(bytes),
-        _ => Ok(None),
+        _ => Ok(Color::default()),
     }
 }
 
@@ -39,12 +56,12 @@ pub(super) fn color_profile(bytes: &[u8], format: ImageFormat) -> Result<Option<
 /// The `VP8X` flag that says an `ICCP` chunk follows.
 const VP8X_ICC: u8 = 0x20;
 
-fn webp(bytes: &[u8]) -> Result<Option<String>, Truncated> {
+fn webp(bytes: &[u8]) -> Result<Color, Truncated> {
     if bytes.len() < 12 {
         return Err(Truncated);
     }
     if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return Ok(None);
+        return Ok(Color::default());
     }
 
     let mut rest = &bytes[12..];
@@ -55,12 +72,12 @@ fn webp(bytes: &[u8]) -> Result<Option<String>, Truncated> {
             // A simple (lossy or lossless) file has no `VP8X`, and so no room for a profile.
             b"VP8X" if first => {
                 if data.first().is_none_or(|flags| flags & VP8X_ICC == 0) {
-                    return Ok(None);
+                    return Ok(Color::default());
                 }
             }
-            b"ICCP" => return Ok(icc::description(data)),
+            b"ICCP" => return Ok(Color::from_icc(data)),
             // The profile must come before the image data; reaching that means it is not there.
-            _ => return Ok(None),
+            _ => return Ok(Color::default()),
         }
         first = false;
         rest = next;
@@ -123,24 +140,75 @@ fn webp_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
 
 // ── AVIF and HEIF ──────────────────────────────────────────────────────────────────────────────────────────────
 
-fn isobmff(bytes: &[u8]) -> Result<Option<String>, Truncated> {
-    // Top-level boxes are walked until `meta`. Running out first is truncation: the `meta` box may sit after `mdat`.
-    let mut rest = bytes;
-    let meta = loop {
-        match next_box(rest)? {
-            Some((kind, body, _)) if &kind == b"meta" => break body,
-            Some((_, _, next)) => rest = next,
-            None => return Err(Truncated),
-        }
-    };
+fn isobmff(bytes: &[u8]) -> Result<Color, Truncated> {
+    let meta = meta(bytes)?;
 
     // Everything below is inside a box whose whole extent is present, so a short read there is a malformed file,
     // not a truncated one, and it gives no profile.
-    Ok(primary_colr(meta).and_then(|colrs| profile_from_colrs(&colrs)))
+    let properties = primary_properties(meta).unwrap_or_default();
+    let mut color = color_from_colrs(&bodies(&properties, b"colr")).unwrap_or_default();
+    if has_tone_map(meta).unwrap_or(false) {
+        color.hdr = Some(Hdr::GainMap);
+    }
+    Ok(color)
 }
 
-/// The bodies of the `colr` properties associated with the primary item, from the body of the `meta` box.
-fn primary_colr(meta: &[u8]) -> Option<Vec<&[u8]>> {
+/// The body of the `meta` box.
+fn meta(bytes: &[u8]) -> Result<&[u8], Truncated> {
+    // Top-level boxes are walked until `meta`. Running out first is truncation: the `meta` box may sit after `mdat`.
+    let mut rest = bytes;
+    loop {
+        match next_box(rest)? {
+            Some((kind, body, _)) if &kind == b"meta" => return Ok(body),
+            Some((_, _, next)) => rest = next,
+            None => return Err(Truncated),
+        }
+    }
+}
+
+fn bodies<'a>(properties: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+    properties
+        .iter()
+        .filter(|(k, _)| k == kind)
+        .map(|(_, body)| *body)
+        .collect()
+}
+
+/// Whether there is a `tmap` item, which ties a gain map to the picture.
+fn has_tone_map(meta: &[u8]) -> Option<bool> {
+    let meta = children(meta.get(4..)?)?;
+    let iinf = find(&meta, b"iinf")?;
+    let count_size = if *iinf.first()? == 0 { 2 } else { 4 };
+    let items = children(iinf.get(4 + count_size..)?)?;
+    Some(items.iter().any(|(_, infe)| {
+        let id_size = if infe.first().is_some_and(|&version| version < 3) {
+            2
+        } else {
+            4
+        };
+        infe.get(6 + id_size..10 + id_size) == Some(b"tmap")
+    }))
+}
+
+/// How a HEIF's container says to turn the picture. The codec does it without saying so.
+pub(super) fn heif_orientation(bytes: &[u8]) -> Orientation {
+    let properties = meta(bytes).ok().and_then(primary_properties).unwrap_or_default();
+    let first = |kind| bodies(&properties, kind).first().and_then(|body| body.first().copied());
+    // In quarter turns anticlockwise, and then the axis to mirror: 0 exchanges top and bottom, 1 left and right.
+    match (first(b"irot").unwrap_or(0) & 3, first(b"imir").map(|axis| axis & 1)) {
+        (0, None) => Orientation::NoTransforms,
+        (1, None) => Orientation::Rotate270,
+        (2, None) => Orientation::Rotate180,
+        (_, None) => Orientation::Rotate90,
+        (0, Some(0)) | (2, Some(_)) => Orientation::FlipVertical,
+        (0, Some(_)) => Orientation::FlipHorizontal,
+        (1, Some(0)) | (3, Some(_)) => Orientation::Rotate90FlipH,
+        (_, Some(_)) => Orientation::Rotate270FlipH,
+    }
+}
+
+/// The type and body of each property associated with the primary item, from the body of the `meta` box.
+fn primary_properties(meta: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     // `meta` is a full box: a version byte and three bytes of flags before its children.
     let meta = children(meta.get(4..)?)?;
 
@@ -154,18 +222,14 @@ fn primary_colr(meta: &[u8]) -> Option<Vec<&[u8]>> {
     let iprp = children(find(&meta, b"iprp")?)?;
     let properties = children(find(&iprp, b"ipco")?)?;
 
-    let mut colrs = Vec::new();
+    let mut found = Vec::new();
     for (_, ipma) in iprp.iter().filter(|(kind, _)| kind == b"ipma") {
         for index in associations(ipma, primary)? {
             // Indices are 1-based; 0 means "no property".
-            if let Some((kind, body)) = index.checked_sub(1).and_then(|i| properties.get(i))
-                && kind == b"colr"
-            {
-                colrs.push(*body);
-            }
+            found.extend(index.checked_sub(1).and_then(|i| properties.get(i)));
         }
     }
-    Some(colrs)
+    Some(found)
 }
 
 /// The `ipco` indices the `ipma` box associates with `item`.
@@ -207,18 +271,28 @@ fn associations(ipma: &[u8], item: u32) -> Option<Vec<usize>> {
     Some(Vec::new())
 }
 
-/// The name for a set of `colr` bodies: an embedded ICC profile's description when there is a profile, otherwise the
-/// table name of a coded color description.
-fn profile_from_colrs(colrs: &[&[u8]]) -> Option<String> {
+/// What a set of `colr` bodies declares: an embedded ICC profile's description when there is a profile, otherwise the
+/// table name of a coded color description. The codes say whether it is HDR even next to a profile.
+fn color_from_colrs(colrs: &[&[u8]]) -> Option<Color> {
+    let nclx = colrs.iter().find(|body| body.get(0..4) == Some(b"nclx"));
+    let transfer = nclx.and_then(|nclx| read_u16(nclx, 6));
+    let hdr = transfer.and_then(Hdr::from_transfer);
+
     let icc = colrs
         .iter()
         .find(|body| matches!(body.get(0..4), Some(b"prof" | b"rICC")));
     if let Some(body) = icc {
-        return icc::description(&body[4..]);
+        let color = Color::from_icc(&body[4..]);
+        return Some(Color {
+            hdr: hdr.or(color.hdr),
+            ..color
+        });
     }
 
-    let nclx = colrs.iter().find(|body| body.get(0..4) == Some(b"nclx"))?;
-    nclx_name(read_u16(nclx, 4)?, read_u16(nclx, 6)?).map(str::to_owned)
+    Some(Color {
+        profile: nclx_name(read_u16(nclx?, 4)?, transfer?).map(str::to_owned),
+        hdr,
+    })
 }
 
 /// Names a CICP color description (ITU-T H.273 primaries and transfer characteristics). Anything outside the table

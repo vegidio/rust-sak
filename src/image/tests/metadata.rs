@@ -1,4 +1,4 @@
-//! EXIF, ICC and XMP, in and out of every format.
+//! EXIF, ICC, XMP and IPTC, in and out of every format.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -11,6 +11,9 @@ use super::super::{embed, tiff_ifd};
 use super::*;
 
 const XMP: &[u8] = "<x:xmpmeta xmlns:x='adobe:ns:meta/'>é</x:xmpmeta>".as_bytes();
+
+/// Two records: the character set, and a keyword.
+const IPTC: &[u8] = b"\x1C\x01\x5A\0\x03\x1B%G\x1C\x02\x19\0\x04hawk";
 
 const EXIF_IFD: u16 = 34665;
 const GPS_IFD: u16 = 34853;
@@ -147,15 +150,17 @@ fn everything() -> Metadata {
         .with_exif(exif_block(false, 1))
         .with_icc(icc_profile(b"RGB "))
         .with_xmp(XMP)
+        .with_iptc(IPTC)
 }
 
-/// [`everything`] but for the other two kinds.
+/// [`everything`] but for the other three kinds.
 fn only(kind: MetadataKind) -> Metadata {
-    let Metadata { exif, icc, xmp } = everything();
+    let Metadata { exif, icc, xmp, iptc } = everything();
     match kind {
         MetadataKind::Exif => Metadata::default().with_exif(exif.unwrap()),
         MetadataKind::Icc => Metadata::default().with_icc(icc.unwrap()),
         MetadataKind::Xmp => Metadata::default().with_xmp(xmp.unwrap()),
+        MetadataKind::Iptc => Metadata::default().with_iptc(iptc.unwrap()),
     }
 }
 
@@ -179,7 +184,8 @@ fn assert_same(actual: &Metadata, expected: &Metadata, format: ImageFormat) {
     if format == ImageFormat::Tiff {
         let tags = |metadata: &Metadata| metadata.exif.as_deref().map(tags);
         assert_eq!(tags(actual), tags(expected), "{format:?}");
-        assert_eq!((&actual.icc, &actual.xmp), (&expected.icc, &expected.xmp), "{format:?}");
+        let others = |metadata: &Metadata| (metadata.icc.clone(), metadata.xmp.clone(), metadata.iptc.clone());
+        assert_eq!(others(actual), others(expected), "{format:?}");
     } else {
         assert_eq!(actual, expected, "{format:?}");
     }
@@ -339,6 +345,58 @@ fn every_orientation_is_applied_once_and_only_once() {
     }
 }
 
+/// The size in the EXIF follows the turn that decoding applies, whichever way the format records it.
+#[test]
+fn the_recorded_size_is_that_of_the_decoded_picture() {
+    // The size as the only two entries of the EXIF directory, at 38, and a thumbnail directory after it.
+    let entry = |tag: u16, value: u32| {
+        let kind: u16 = if tag == 274 { 3 } else { 4 };
+        [
+            &tag.to_le_bytes()[..],
+            &kind.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &value.to_le_bytes(),
+        ]
+        .concat()
+    };
+    let block = |orientation| {
+        [
+            &b"II*\0\x08\0\0\0\x02\0"[..],
+            &entry(274, orientation),
+            &entry(EXIF_IFD, 38),
+            &68u32.to_le_bytes(),
+            &[2, 0],
+            &entry(0xA002, 64),
+            &entry(0xA003, 48),
+            &[0; 10],
+        ]
+        .concat()
+    };
+
+    let formats = ImageFormat::ALL
+        .into_iter()
+        .filter(|format| format.supports_metadata(MetadataKind::Exif));
+    for format in formats {
+        for value in 1..=8 {
+            let metadata = Metadata::default().with_exif(block(value));
+            let bytes = encode_with(&sample_image_sized(64, 48), format, &metadata).unwrap();
+            let decoded = decode_bytes(&bytes).unwrap();
+            let exif = read_metadata_bytes(&bytes).unwrap().exif.unwrap();
+            let tags = tags(&exif);
+            let size = |tag| u32::try_from(tags[&(EXIF_IFD, tag)].1[0]).unwrap();
+            let context = format!("{format:?}, orientation {value}");
+            assert_eq!(
+                (size(0xA002), size(0xA003)),
+                (decoded.width(), decoded.height()),
+                "{context}"
+            );
+            if format != ImageFormat::Tiff {
+                assert_eq!(exif[34..38] == [0; 4], value != 1, "{context}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_webp_orientation_and_profile_are_found_past_the_probe_prefix() {
     let noise = DynamicImage::ImageRgb8(RgbImage::from_fn(256, 128, |x, y| {
@@ -376,7 +434,13 @@ fn a_kind_the_format_cannot_store_is_refused() {
     let unsupported = [
         (ImageFormat::Bmp, MetadataKind::Exif),
         (ImageFormat::Bmp, MetadataKind::Xmp),
+        (ImageFormat::Bmp, MetadataKind::Iptc),
         (ImageFormat::Gif, MetadataKind::Exif),
+        (ImageFormat::Gif, MetadataKind::Iptc),
+        (ImageFormat::Png, MetadataKind::Iptc),
+        (ImageFormat::Avif, MetadataKind::Iptc),
+        (ImageFormat::Heif, MetadataKind::Iptc),
+        (ImageFormat::WebP, MetadataKind::Iptc),
     ];
     for format in ImageFormat::ALL {
         for kind in MetadataKind::ALL {

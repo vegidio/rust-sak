@@ -3,6 +3,7 @@ use ::image::{ColorType, DynamicImage, Rgb, RgbImage};
 use super::dispatch::{make_compatible, writes_grayscale};
 use super::*;
 
+mod gain_map;
 mod metadata;
 
 /// An 8x8 RGB gradient — RGB (no alpha) so every format, including JPEG, can encode it.
@@ -1102,13 +1103,13 @@ mod color_profile {
             (heif, ImageFormat::Heif),
         ] {
             for len in 0..bytes.len() {
-                let _ = super::super::container::color_profile(&bytes[..len], format);
+                let _ = super::super::container::color(&bytes[..len], format).map(|color| color.profile);
             }
             let mut garbage = bytes.clone();
             for byte in garbage.iter_mut().skip(12).step_by(7) {
                 *byte = 0xFF;
             }
-            let _ = super::super::container::color_profile(&garbage, format);
+            let _ = super::super::container::color(&garbage, format).map(|color| color.profile);
         }
     }
 }
@@ -1831,7 +1832,13 @@ mod raw {
         let exif = super::metadata::exif_block(true, 6);
         let profile = super::metadata::icc_profile(b"RGB ");
         let mut dng = red_dng();
-        crate::image::tiff_ifd::embed(&mut dng, Some(&exif), Some(&profile), Some(b"<xmp/>")).unwrap();
+        let stored = crate::image::metadata::CheckedMetadata {
+            exif: Some(&exif),
+            icc: Some(&profile),
+            xmp: Some(b"<xmp/>"),
+            iptc: None,
+        };
+        crate::image::tiff_ifd::embed(&mut dng, stored).unwrap();
 
         let path = std::env::temp_dir().join(format!("rust_sak_raw_metadata_{}.dng", std::process::id()));
         std::fs::write(&path, &dng).unwrap();

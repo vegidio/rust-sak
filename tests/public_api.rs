@@ -115,10 +115,47 @@ mod github {
 #[cfg(feature = "image")]
 mod image {
     use rust_sak::image::{
-        EncodeOptions, ImageError, ImageFormat, Metadata, MetadataKind, decode_bytes, encode_file_with_metadata,
-        encode_writer, encode_writer_with_metadata, format_from_bytes, probe_bytes, read_metadata_bytes,
-        read_metadata_file, rotate,
+        Cicp, EncodeOptions, GainMap, Hdr, ImageError, ImageFormat, Metadata, MetadataKind, decode_bytes,
+        encode_file_with_gain_map, encode_file_with_metadata, encode_writer, encode_writer_with_gain_map,
+        encode_writer_with_metadata, format_from_bytes, probe_bytes, read_gain_map_bytes, read_gain_map_file,
+        read_metadata_bytes, read_metadata_file, rotate,
     };
+
+    #[test]
+    fn a_gain_map_round_trips_through_the_public_api() {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(32, 32));
+        // One gain for all channels, from 0 to 1, with every denominator 1.
+        let mut metadata = vec![0, 0, 0, 0, 0x40];
+        for number in [0u32, 1, 0, 1, 1, 0, 0] {
+            metadata.extend([number.to_be_bytes(), 1u32.to_be_bytes()].concat());
+        }
+        let mut gain_map = GainMap::new(image::DynamicImage::new_luma8(16, 16), metadata);
+        gain_map.alternate_cicp = Some(Cicp {
+            primaries: 1,
+            transfer: 16,
+            matrix: 6,
+            full_range: true,
+        });
+
+        let mut bytes = Vec::new();
+        let none = Metadata::default();
+        encode_writer_with_gain_map(&image, &mut bytes, ImageFormat::Jpeg, None, &none, &gain_map).unwrap();
+        assert_eq!(probe_bytes(&bytes).unwrap().hdr, Some(Hdr::GainMap));
+        assert_eq!(
+            read_gain_map_bytes(&bytes).unwrap().unwrap().metadata,
+            gain_map.metadata
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picture.heic");
+        encode_file_with_gain_map(&image, &path, None, &none, &gain_map).unwrap();
+        let read = read_gain_map_file(&path).unwrap().unwrap();
+        assert_eq!(read.alternate_cicp, gain_map.alternate_cicp);
+
+        assert!(!ImageFormat::Png.supports_gain_map());
+        let err = encode_writer_with_gain_map(&image, &mut Vec::new(), ImageFormat::Png, None, &none, &gain_map);
+        assert!(matches!(err, Err(ImageError::UnsupportedGainMap { .. })));
+    }
 
     #[test]
     fn metadata_round_trips_through_the_public_api() {

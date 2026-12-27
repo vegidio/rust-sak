@@ -18,20 +18,7 @@ pub(super) fn description(profile: &[u8]) -> Option<String> {
         return None;
     }
 
-    // Each tag-table entry is a signature, an offset and a size. `map_while` stops at the first entry past the end, so
-    // a garbage count costs nothing.
-    let count = read_u32(profile, HEADER_LEN)? as usize;
-    let tag = (0..count)
-        .map_while(|i| {
-            let entry = HEADER_LEN + 4 + i * 12;
-            profile.get(entry..entry + 12)
-        })
-        .find(|entry| &entry[0..4] == b"desc")?;
-
-    let offset = read_u32(tag, 4)? as usize;
-    let size = read_u32(tag, 8)? as usize;
-    let data = profile.get(offset..offset.checked_add(size)?)?;
-
+    let data = tag(profile, b"desc")?;
     let text = match data.get(0..4)? {
         b"desc" => text_description(data)?,
         b"mluc" => multi_localized(data)?,
@@ -40,6 +27,33 @@ pub(super) fn description(profile: &[u8]) -> Option<String> {
 
     let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     (!text.is_empty()).then(|| text.chars().take(MAX_CHARS).collect::<String>().trim_end().to_owned())
+}
+
+/// The H.273 transfer code in the ICC `profile`'s `cicp` tag, which is how a profile says it is for PQ or HLG.
+pub(super) fn transfer(profile: &[u8]) -> Option<u16> {
+    if profile.get(36..40)? != b"acsp" {
+        return None;
+    }
+    // The signature, 4 reserved bytes, then the primaries and the transfer.
+    let data = tag(profile, b"cicp")?;
+    (data.get(0..4)? == b"cicp").then(|| data.get(9).copied().map(u16::from))?
+}
+
+/// The data of the tag with the given signature.
+fn tag<'a>(profile: &'a [u8], signature: &[u8; 4]) -> Option<&'a [u8]> {
+    // Each tag-table entry is a signature, an offset and a size. `map_while` stops at the first entry past the end, so
+    // a garbage count costs nothing.
+    let count = read_u32(profile, HEADER_LEN)? as usize;
+    let tag = (0..count)
+        .map_while(|i| {
+            let entry = HEADER_LEN + 4 + i * 12;
+            profile.get(entry..entry + 12)
+        })
+        .find(|entry| &entry[0..4] == signature)?;
+
+    let offset = read_u32(tag, 4)? as usize;
+    let size = read_u32(tag, 8)? as usize;
+    profile.get(offset..offset.checked_add(size)?)
 }
 
 /// ICC v2 `textDescriptionType`: the signature, 4 reserved bytes, an ASCII count (which includes the terminating

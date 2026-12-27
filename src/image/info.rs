@@ -1,4 +1,4 @@
-use super::ImageFormat;
+use super::{Hdr, ImageFormat};
 
 /// Metadata describing an image, read from its header **without decoding the pixels**.
 ///
@@ -31,4 +31,9 @@ pub struct ImageInfo {
     /// `Rec. 2020`, `Rec. 2100 PQ` or `Rec. 2100 HLG`. A combination outside that table gives `None` rather than a
     /// guess.
     pub color_profile: Option<String>,
+    /// How the file provides high dynamic range, or `None` for an ordinary picture.
+    ///
+    /// Decoding keeps none of it by itself: a [`GainMap`](super::GainMap) has to be read and written separately, and
+    /// PQ or HLG pixels only look right with a profile or codes that say what they are.
+    pub hdr: Option<Hdr>,
 }

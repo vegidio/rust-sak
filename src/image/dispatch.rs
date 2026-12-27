@@ -1,4 +1,4 @@
-use std::io::{BufRead, Cursor, Seek, Write};
+use std::io::{BufRead, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -10,11 +10,12 @@ use ::image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, 
 use super::container;
 use super::embed::{self, InsertAt};
 use super::error::{ImageError, Result};
+use super::gain_map::{Cicp, GainMap, Hdr, Parameters};
 use super::icc;
 use super::info::ImageInfo;
-use super::metadata::{CheckedMetadata, Metadata, StoredMetadata};
-use super::tiff_ifd;
+use super::metadata::{CheckedMetadata, Metadata, MetadataKind, StoredMetadata, strip_exif_prefix};
 use super::{EncodeOptions, ImageFormat};
+use super::{exif, jpeg, tiff_ifd, xmp};
 
 /// What a decode should be routed to: one of the formats [`ImageFormat`] names, or camera RAW.
 ///
@@ -136,19 +137,38 @@ pub(super) fn read_metadata_any(mut reader: impl BufRead + Seek, format: DecodeF
         DecodeFormat::Image(ImageFormat::Avif) => Ok(::avif::AvifDecoder::new(reader)
             .and_then(stored_metadata)
             .map_err(::avif::AvifError::from)?),
-        DecodeFormat::Image(ImageFormat::Heif) => Ok(::heif::HeifDecoder::new(reader)
-            .and_then(stored_metadata)
-            .map_err(::heif::HeifError::from)?),
+        DecodeFormat::Image(ImageFormat::Heif) => {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            let mut decoder = ::heif::HeifDecoder::new(Cursor::new(&bytes)).map_err(::heif::HeifError::from)?;
+            let mut stored = StoredMetadata::from_decoder(&mut decoder).map_err(::heif::HeifError::from)?;
+            // The codec has turned the picture, and reset the orientation in the EXIF, by the time it is asked.
+            let turn = container::heif_orientation(&bytes);
+            stored.turn = Some(turn);
+            stored.size = stored.size.map(|size| upright_size(size, turn));
+            Ok(Metadata::from_stored(stored, !decoder.color_type().has_color()))
+        }
+        DecodeFormat::Image(ImageFormat::Jpeg) => {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            let mut decoder = native_decoder(Cursor::new(&bytes), ImageFormat::Jpeg)?;
+            let mut stored = StoredMetadata::from_decoder(&mut decoder)?;
+            // The decoder knows neither of XMP in two parts nor of the Photoshop resources around the IPTC.
+            stored.xmp = jpeg::read_xmp(&bytes);
+            stored.iptc = jpeg::read_iptc(&bytes);
+            Ok(Metadata::from_stored(stored, !decoder.color_type().has_color()))
+        }
         DecodeFormat::Image(ImageFormat::WebP) => Ok(::webp::WebpDecoder::new(reader)
             .and_then(stored_metadata)
             .map_err(::webp::WebpError::from)?),
         DecodeFormat::Image(native) => {
             let stored = read_beside_decoder(&mut reader, native)?;
             let mut decoder = native_decoder(reader, native)?;
-            let stored = match stored {
+            let mut stored = match stored {
                 Some(stored) => stored,
                 None => StoredMetadata::from_decoder(&mut decoder)?,
             };
+            stored.size = Some(decoder.dimensions());
             Ok(Metadata::from_stored(stored, !decoder.color_type().has_color()))
         }
     }
@@ -191,8 +211,49 @@ fn read_icc_beside_decoder(
 }
 
 fn stored_metadata(mut decoder: impl ImageDecoder) -> ImageResult<Metadata> {
-    let stored = StoredMetadata::from_decoder(&mut decoder)?;
+    let mut stored = StoredMetadata::from_decoder(&mut decoder)?;
+    // AVIF goes by its container's own orientation rather than the one in the EXIF.
+    stored.turn = Some(decoder.orientation().unwrap_or(Orientation::NoTransforms));
     Ok(Metadata::from_stored(stored, !decoder.color_type().has_color()))
+}
+
+/// Reads the gain map of the image in `bytes`, turned upright as a decode turns the picture. Formats that have none, RAW
+/// included, give `None`.
+pub(super) fn read_gain_map_any(bytes: &[u8], format: DecodeFormat) -> Result<Option<GainMap>> {
+    match format {
+        DecodeFormat::Image(ImageFormat::Jpeg) => jpeg::read_gain_map(bytes),
+        DecodeFormat::Image(ImageFormat::Avif) => {
+            let Some(found) = ::avif::read_gain_map(bytes)? else {
+                return Ok(None);
+            };
+            let mut gain_map = GainMap::new(found.image, found.metadata);
+            gain_map.alternate_icc = found.alternate_icc;
+            gain_map.alternate_cicp = found.alternate_cicp.map(|cicp| Cicp {
+                primaries: cicp.primaries,
+                transfer: cicp.transfer,
+                matrix: cicp.matrix,
+                full_range: cicp.full_range,
+            });
+            let mut decoder = ::avif::AvifDecoder::new(Cursor::new(bytes)).map_err(::avif::AvifError::from)?;
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            Ok(Some(gain_map.turned(orientation)))
+        }
+        DecodeFormat::Image(ImageFormat::Heif) => {
+            let Some(found) = ::heif::read_gain_map(bytes)? else {
+                return Ok(None);
+            };
+            let mut gain_map = GainMap::new(found.image, found.metadata);
+            gain_map.alternate_icc = found.alternate_icc;
+            gain_map.alternate_cicp = found.alternate_cicp.map(|cicp| Cicp {
+                primaries: cicp.primaries,
+                transfer: cicp.transfer,
+                matrix: cicp.matrix,
+                full_range: cicp.full_range,
+            });
+            Ok(Some(gain_map))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Reads `bytes` known to be in `format` and returns its header metadata **without decoding the pixels**,
@@ -204,14 +265,17 @@ pub(super) fn probe_with_format(bytes: &[u8], format: ImageFormat) -> Result<Ima
         orient(&mut info, container::webp_orientation(&mut Cursor::new(bytes)));
     }
     // `bytes` is taken to be the whole file, so running out of it means there is no profile to find.
-    if let Ok(Some(profile)) = container::color_profile(bytes, format) {
-        info.color_profile = Some(profile);
+    if matches!(format, ImageFormat::Avif | ImageFormat::Heif | ImageFormat::WebP)
+        && let Ok(color) = container::color(bytes, format)
+    {
+        info.color_profile = color.profile;
+        info.hdr = color.hdr;
     }
     Ok(info)
 }
 
 /// [`probe_with_format`] from what may be only the start of a file, without the two things that can lie further in: the
-/// `avif`/`heif`/`webp` color profile, left `None` for the caller to fill in from [`container::color_profile`], and the
+/// `avif`/`heif`/`webp` color profile, left `None` for the caller to fill in from [`container::color`], and the
 /// WebP orientation, for the caller to apply from [`container::webp_orientation`].
 pub(super) fn probe_codec(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo> {
     let (width, height, color_type, bit_depth) = match format {
@@ -240,6 +304,7 @@ pub(super) fn probe_codec(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo
         color_type,
         bit_depth,
         color_profile: None,
+        hdr: None,
     })
 }
 
@@ -254,6 +319,7 @@ pub(super) fn probe_codec(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo
 /// If `format` is one of the formats with a dedicated codec (`avif`/`heif`/`webp`), which have no `image` crate
 /// decoder to read from.
 pub(super) fn probe_native(mut reader: impl BufRead + Seek, format: ImageFormat) -> Result<ImageInfo> {
+    let hdr = probe_native_hdr(&mut reader, format)?;
     let stored_icc = read_icc_beside_decoder(&mut reader, format)?;
     let mut decoder = native_decoder(reader, format)?;
 
@@ -268,6 +334,7 @@ pub(super) fn probe_native(mut reader: impl BufRead + Seek, format: ImageFormat)
         Some(icc) => icc,
         None => decoder.icc_profile().ok().flatten(),
     };
+    let hdr = hdr.or_else(|| icc::transfer(color_profile.as_deref()?).and_then(Hdr::from_transfer));
     let color_profile = color_profile.and_then(|profile| icc::description(&profile));
 
     Ok(ImageInfo {
@@ -277,17 +344,49 @@ pub(super) fn probe_native(mut reader: impl BufRead + Seek, format: ImageFormat)
         color_type,
         bit_depth,
         color_profile,
+        hdr,
     })
+}
+
+/// How a native-format file provides high dynamic range other than through its color profile, and rewinds `reader`.
+fn probe_native_hdr(reader: &mut (impl BufRead + Seek), format: ImageFormat) -> std::io::Result<Option<Hdr>> {
+    let hdr = match format {
+        ImageFormat::Jpeg => jpeg::probe_hdr(reader)?,
+        ImageFormat::Png => png_transfer(reader)?.and_then(Hdr::from_transfer),
+        _ => return Ok(None),
+    };
+    reader.rewind()?;
+    Ok(hdr)
+}
+
+/// The transfer code in a PNG's `cICP` chunk, which comes ahead of the pixels.
+fn png_transfer(reader: &mut (impl BufRead + Seek)) -> std::io::Result<Option<u16>> {
+    reader.seek(SeekFrom::Start(8))?;
+    loop {
+        // The length and type of a chunk, whose data a checksum of 4 bytes follows.
+        let mut header = [0; 8];
+        if reader.read_exact(&mut header).is_err() {
+            return Ok(None);
+        }
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        match &header[4..] {
+            b"cICP" => {
+                let mut codes = [0; 2];
+                return Ok(reader.read_exact(&mut codes).ok().map(|()| codes[1].into()));
+            }
+            b"IDAT" | b"IEND" => return Ok(None),
+            _ => reader.seek(SeekFrom::Current(i64::from(length) + 4))?,
+        };
+    }
 }
 
 /// The size of a `width` by `height` frame once turned the way `orientation` says, which is the size a decode hands
 /// back: a frame stored on its side is reported upright.
 fn upright_size((width, height): (u32, u32), orientation: Orientation) -> (u32, u32) {
-    match orientation {
-        Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH => {
-            (height, width)
-        }
-        _ => (width, height),
+    if exif::swaps_sides(orientation) {
+        (height, width)
+    } else {
+        (width, height)
     }
 }
 
@@ -428,7 +527,29 @@ pub(super) fn encode_into<W: Write>(
     metadata: CheckedMetadata<'_>,
     writer: &mut W,
 ) -> Result<()> {
-    let CheckedMetadata { exif, icc, xmp } = metadata;
+    encode_into_with(image, options, metadata, None, writer)
+}
+
+/// A gain map known to be writable, and what its metadata says.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CheckedGainMap<'a> {
+    pub(super) gain_map: &'a GainMap,
+    pub(super) parameters: &'a Parameters,
+}
+
+/// The lowest quality a gain map is written with. Its errors show up as wrong brightness over a whole area, and it is
+/// small enough for the difference to cost little.
+const MIN_GAIN_MAP_QUALITY: u8 = 90;
+
+/// [`encode_into`], with a gain map beside the picture.
+pub(super) fn encode_into_with<W: Write>(
+    image: &DynamicImage,
+    options: EncodeOptions,
+    metadata: CheckedMetadata<'_>,
+    gain_map: Option<CheckedGainMap<'_>>,
+    writer: &mut W,
+) -> Result<()> {
+    let CheckedMetadata { exif, icc, xmp, iptc } = metadata;
     let owned = |block: Option<&[u8]>| block.map(<[u8]>::to_vec).unwrap_or_default();
 
     // Ahead of the `match`, so no codec below is reachable without it. See [`make_compatible`] for what it converts.
@@ -456,18 +577,38 @@ pub(super) fn encode_into<W: Write>(
                     }
                 }
                 EncodeOptions::Gif => embed::embed_in_gif(&mut encoded, icc, xmp),
-                _ if exif.is_some() || icc.is_some() || xmp.is_some() => {
-                    tiff_ifd::embed(&mut encoded, exif, icc, xmp)?;
+                _ if exif.is_some() || icc.is_some() || xmp.is_some() || iptc.is_some() => {
+                    tiff_ifd::embed(&mut encoded, metadata)?;
                 }
                 _ => {}
             }
             writer.write_all(&encoded)?;
         }
         EncodeOptions::Jpeg { quality } => {
-            let xmp = xmp.map(embed::jpeg_xmp_segment);
-            let writer = InsertAt::new(writer, embed::jpeg_xmp_position(exif), xmp.as_deref());
-            let encoder = JpegEncoder::new_with_quality(writer, quality);
-            image.write_with_encoder(with_exif_and_icc(encoder, exif, icc)?)?;
+            let at = embed::jpeg_xmp_position(exif);
+            let encode = |writer: &mut dyn Write, insert: &[u8]| -> Result<()> {
+                let writer = InsertAt::new(writer, at, Some(insert));
+                let encoder = JpegEncoder::new_with_quality(writer, quality);
+                Ok(image.write_with_encoder(with_exif_and_icc(encoder, exif, icc)?)?)
+            };
+            let segments = |xmp: Option<&[u8]>| {
+                // Checked to be possible before anything was written.
+                let mut segments = xmp.and_then(jpeg::xmp_segments).unwrap_or_default();
+                segments.extend(iptc.map(jpeg::iptc_segment).unwrap_or_default());
+                segments
+            };
+
+            match gain_map {
+                None => encode(writer, &segments(xmp))?,
+                Some(CheckedGainMap { gain_map, parameters }) => {
+                    let quality = quality.max(MIN_GAIN_MAP_QUALITY);
+                    let encoded = jpeg::encode_gain_map(gain_map, parameters, quality)?;
+                    let xmp = xmp::with_gain_map(xmp, encoded.len());
+                    jpeg::write_with_gain_map(writer, at, segments(xmp.as_deref()), &encoded, |picture, insert| {
+                        encode(picture, insert)
+                    })?;
+                }
+            }
         }
         EncodeOptions::Png { compression, filter } => {
             let xmp = xmp.map(embed::png_xmp_chunk);
@@ -489,6 +630,20 @@ pub(super) fn encode_into<W: Write>(
             if let Some(threads) = threads {
                 encoder = encoder.with_threads(threads);
             }
+            if let Some(CheckedGainMap { gain_map, parameters }) = gain_map {
+                let (alternate_icc, alternate_cicp) = gain_map.alternate_color(parameters, icc);
+                let mut converted = ::avif::GainMap::new(gain_map.image.clone(), parameters.to_bytes());
+                converted.alternate_icc = alternate_icc;
+                converted.alternate_cicp = alternate_cicp.map(|cicp| ::avif::Cicp {
+                    primaries: cicp.primaries,
+                    transfer: cicp.transfer,
+                    matrix: cicp.matrix,
+                    full_range: cicp.full_range,
+                });
+                encoder = encoder
+                    .with_gain_map(converted)
+                    .with_gain_map_quality(quality.max(MIN_GAIN_MAP_QUALITY));
+            }
             // Held across the encode itself, not just the encoder's construction: the global state the codec keeps is
             // read as it runs.
             let _guard = AVIF_ENCODE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -499,13 +654,27 @@ pub(super) fn encode_into<W: Write>(
             preset,
             chroma,
         } => {
-            let encoder = ::heif::HeifEncoder::new(writer)
+            let mut encoder = ::heif::HeifEncoder::new(writer)
                 .with_quality(quality)
                 .with_preset(preset)
                 .with_chroma(chroma)
                 .with_exif(owned(exif))
                 .with_icc(owned(icc))
                 .with_xmp(owned(xmp));
+            if let Some(CheckedGainMap { gain_map, parameters }) = gain_map {
+                let (alternate_icc, alternate_cicp) = gain_map.alternate_color(parameters, icc);
+                let mut converted = ::heif::GainMap::new(gain_map.image.clone(), parameters.to_bytes());
+                converted.alternate_icc = alternate_icc;
+                converted.alternate_cicp = alternate_cicp.map(|cicp| ::heif::Cicp {
+                    primaries: cicp.primaries,
+                    transfer: cicp.transfer,
+                    matrix: cicp.matrix,
+                    full_range: cicp.full_range,
+                });
+                encoder = encoder
+                    .with_gain_map(converted)
+                    .with_gain_map_quality(quality.max(MIN_GAIN_MAP_QUALITY));
+            }
             image.write_with_encoder(encoder)?;
         }
         EncodeOptions::WebP {
@@ -532,7 +701,7 @@ pub(super) fn encode_into<W: Write>(
 }
 
 /// Hands the `image` crate's JPEG or PNG encoder the two kinds of metadata it takes.
-fn with_exif_and_icc<E: ImageEncoder>(mut encoder: E, exif: Option<&[u8]>, icc: Option<&[u8]>) -> Result<E> {
+pub(super) fn with_exif_and_icc<E: ImageEncoder>(mut encoder: E, exif: Option<&[u8]>, icc: Option<&[u8]>) -> Result<E> {
     if let Some(exif) = exif {
         encoder
             .set_exif_metadata(exif.to_vec())
@@ -544,4 +713,61 @@ fn with_exif_and_icc<E: ImageEncoder>(mut encoder: E, exif: Option<&[u8]>, icc: 
             .map_err(::image::ImageError::Unsupported)?;
     }
     Ok(encoder)
+}
+
+/// Encodes `image` with a gain map, having checked first that everything can be written.
+///
+/// Readers disagree on how AVIF and HEIF record that a picture and its gain map are both to be turned, and some then
+/// ignore the gain map. So for those the pixels are turned instead.
+pub(super) fn encode_with_gain_map<W: Write>(
+    image: &DynamicImage,
+    format: ImageFormat,
+    options: Option<EncodeOptions>,
+    metadata: &Metadata,
+    gain_map: &GainMap,
+    writer: impl FnOnce() -> std::io::Result<W>,
+) -> Result<W> {
+    let options = resolve_options(format, options)?;
+    let parameters = gain_map.check(format)?;
+
+    let orientation = metadata.exif.as_deref().map_or(Orientation::NoTransforms, |exif| {
+        exif::orientation(strip_exif_prefix(exif))
+    });
+    let turned = (format != ImageFormat::Jpeg && orientation != Orientation::NoTransforms).then(|| {
+        let mut image = image.clone();
+        let size = (image.width(), image.height());
+        image.apply_orientation(orientation);
+        let mut metadata = metadata.clone();
+        metadata.exif = metadata.exif.map(|exif| {
+            let mut exif = strip_exif_prefix(&exif).to_vec();
+            exif::turn_upright(&mut exif, orientation, Some(size));
+            exif
+        });
+        (image, metadata, gain_map.clone().turned(orientation))
+    });
+    let (image, metadata, gain_map) = match &turned {
+        Some((image, metadata, gain_map)) => (image, metadata, gain_map),
+        None => (image, metadata, gain_map),
+    };
+
+    let checked = metadata.check(image, format)?;
+    if format == ImageFormat::Jpeg {
+        // What is declared there grows the packet, so whether it still fits is only known now. The length of the gain
+        // map is not, but its digits are few.
+        let declared = xmp::with_gain_map(checked.xmp, u32::MAX as usize);
+        if declared.is_none_or(|xmp| jpeg::xmp_segments(&xmp).is_none()) {
+            return Err(ImageError::InvalidMetadata {
+                kind: MetadataKind::Xmp,
+                reason: "a gain map cannot be declared in it".into(),
+            });
+        }
+    }
+
+    let mut writer = writer()?;
+    let gain_map = CheckedGainMap {
+        gain_map,
+        parameters: &parameters,
+    };
+    encode_into_with(image, options, checked, Some(gain_map), &mut writer)?;
+    Ok(writer)
 }

@@ -7,7 +7,7 @@ use super::error::Result;
 use super::metadata::Metadata;
 use super::{EncodeOptions, ImageFormat};
 
-/// [`encode_writer`](super::encode_writer), with EXIF, ICC and XMP metadata written into the image.
+/// [`encode_writer`](super::encode_writer), with EXIF, ICC, XMP and IPTC metadata written into the image.
 ///
 /// See [`encode_file_with_metadata`](super::encode_file_with_metadata) for what is expected of the metadata. It is
 /// checked first, so when it is refused nothing has been written.

@@ -23,9 +23,10 @@ image = { version = "0.25", default-features = false }
 use rust_sak::image::{
     decode_file, decode_bytes, decode_bytes_with_format, format_from_bytes,
     probe_file, probe_bytes,
-    read_metadata_file, read_metadata_bytes,
+    read_metadata_file, read_metadata_bytes, read_gain_map_file, read_gain_map_bytes,
     encode_file, encode_writer, encode_file_with_metadata, encode_writer_with_metadata,
-    ImageFormat, ImageInfo, Metadata, MetadataKind, EncodeOptions, PngCompression, PngFilter, Preset, Chroma,
+    encode_file_with_gain_map, encode_writer_with_gain_map,
+    ImageFormat, ImageInfo, Metadata, MetadataKind, GainMap, Cicp, Hdr, EncodeOptions, PngCompression, PngFilter, Preset, Chroma,
     ImageError, Result,
 };
 ```
@@ -61,10 +62,19 @@ Every decode returns the picture **upright**: an orientation recorded in the fil
 
 | Function              | Signature                                                           | What it does                                                                     |
 |-----------------------|---------------------------------------------------------------------|----------------------------------------------------------------------------------|
-| `read_metadata_file`  | `fn read_metadata_file(path: impl AsRef<Path>) -> Result<Metadata>` | Reads the EXIF, ICC and XMP blocks; format from the **extension**.               |
+| `read_metadata_file`  | `fn read_metadata_file(path: impl AsRef<Path>) -> Result<Metadata>` | Reads the EXIF, ICC, XMP and IPTC blocks; format from the **extension**.               |
 | `read_metadata_bytes` | `fn read_metadata_bytes(bytes: &[u8]) -> Result<Metadata>`          | Same, for in-memory bytes; format guessed from the **magic bytes**.              |
 
-See [Metadata](#metadata-exif-icc-xmp) for what comes back and how to write it.
+See [Metadata](#metadata-exif-icc-xmp-iptc) for what comes back and how to write it.
+
+### Reading a gain map
+
+| Function              | Signature                                                                  | What it does                                                                                              |
+|-----------------------|----------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
+| `read_gain_map_file`  | `fn read_gain_map_file(path: impl AsRef<Path>) -> Result<Option<GainMap>>` | Reads and decodes the HDR gain map, if there is one, but not the picture; format from the **extension**.  |
+| `read_gain_map_bytes` | `fn read_gain_map_bytes(bytes: &[u8]) -> Result<Option<GainMap>>`          | Same, for in-memory bytes; format guessed from the **magic bytes**.                                       |
+
+See [HDR gain maps](#hdr-gain-maps).
 
 ### Transforming
 
@@ -121,6 +131,8 @@ and `fit` are the pieces that were missing.
 | `encode_writer` | `fn encode_writer(image: &DynamicImage, writer: &mut impl Write, format: ImageFormat, options: Option<EncodeOptions>) -> Result<()>` | Encodes to any `Write` sink with an **explicit** format.            |
 | `encode_file_with_metadata` | `fn encode_file_with_metadata(image: &DynamicImage, path: impl AsRef<Path>, options: Option<EncodeOptions>, metadata: &Metadata) -> Result<()>` | `encode_file`, with metadata written into the file. |
 | `encode_writer_with_metadata` | `fn encode_writer_with_metadata(image: &DynamicImage, writer: &mut impl Write, format: ImageFormat, options: Option<EncodeOptions>, metadata: &Metadata) -> Result<()>` | `encode_writer`, with metadata written into the image. |
+| `encode_file_with_gain_map` | `fn encode_file_with_gain_map(image: &DynamicImage, path: impl AsRef<Path>, options: Option<EncodeOptions>, metadata: &Metadata, gain_map: &GainMap) -> Result<()>` | `encode_file_with_metadata`, with an HDR gain map beside the image. |
+| `encode_writer_with_gain_map` | `fn encode_writer_with_gain_map(image: &DynamicImage, writer: &mut impl Write, format: ImageFormat, options: Option<EncodeOptions>, metadata: &Metadata, gain_map: &GainMap) -> Result<()>` | `encode_writer_with_metadata`, with an HDR gain map beside the image. |
 
 For every encoder, pass `options: None` to use the format's defaults. A `Some(_)` whose variant targets a **different** format than the destination yields `ImageError::FormatMismatch`.
 
@@ -136,7 +148,7 @@ The conversion loses as little as the destination forces:
 
 A picture the target already accepts is **not** converted — it is handed to the codec as it stands, so a lossless format writes it byte for byte. This matters most for RAW, which always develops to 16-bit: a `.nef` exported as PNG or TIFF keeps its depth, and the same file exported as WebP or JPEG comes back 8-bit.
 
-## Metadata (EXIF, ICC, XMP)
+## Metadata (EXIF, ICC, XMP, IPTC)
 
 A `DynamicImage` is only pixels, so `decode_*` and `encode_*` on their own lose the capture date, the GPS position and the color profile. Read them separately and pass them on:
 
@@ -149,13 +161,14 @@ encode_file_with_metadata(&image, "photo.jpg", None, &metadata)?;
 # Ok::<(), rust_sak::image::ImageError>(())
 ```
 
-`Metadata` holds the raw bytes of each kind as a public `Option<Vec<u8>>`, and can be built from nothing with `with_exif`, `with_icc` and `with_xmp`. The blocks are not interpreted here; a crate such as [`kamadak-exif`](https://crates.io/crates/kamadak-exif) parses the EXIF one.
+`Metadata` holds the raw bytes of each kind as a public `Option<Vec<u8>>`, and can be built from nothing with `with_exif`, `with_icc`, `with_xmp` and `with_iptc`. The blocks are not interpreted here; a crate such as [`kamadak-exif`](https://crates.io/crates/kamadak-exif) parses the EXIF one.
 
 | Kind | BMP | GIF | JPEG | PNG | TIFF | AVIF | HEIF | WebP |
 |------|-----|-----|------|-----|------|------|------|------|
 | EXIF | –   | –   | ✓    | ✓   | ✓    | ✓    | ✓    | ✓    |
 | ICC  | ✓   | ✓   | ✓    | ✓   | ✓    | ✓    | ✓    | ✓    |
 | XMP  | –   | ✓   | ✓    | ✓   | ✓    | ✓    | ✓    | ✓    |
+| IPTC | –   | –   | ✓    | –   | ✓    | –    | –    | –    |
 
 **Nothing is dropped silently.** Writing a kind the format cannot store is `ImageError::UnsupportedMetadata`. To accept the loss, say so with `metadata.retain_supported(format)`; to ask first, use `format.supports_metadata(kind)`.
 
@@ -163,8 +176,10 @@ encode_file_with_metadata(&image, "photo.jpg", None, &metadata)?;
 
 What comes back describes the pixels `decode_*` returns, so the two can be written out together:
 
-- **The EXIF orientation is reset to normal**, because the decode has applied it. Otherwise every viewer would turn the picture a second time. An orientation repeated inside the XMP is left as it is.
+- **The EXIF orientation is reset to normal**, because the decode has applied it. Otherwise every viewer would turn the picture a second time. If that did turn the picture, its recorded width and height are exchanged to match, and the thumbnail, which was not turned, is dropped. Nothing in the block moves, so maker notes stay valid. An orientation repeated inside the XMP is left as it is.
 - **A profile for other pixels is left out**: a CMYK JPEG decodes to RGB, which its profile does not describe. `ImageInfo::color_profile` still names it.
+- **XMP does not mention other images in the file**, such as a gain map: a new file made from the pixels would not have them.
+- **IPTC is the records alone**, without the Photoshop resources a JPEG wraps them in. One of those is another thumbnail.
 - **EXIF starts at its TIFF header**, without the `Exif\0\0` that JPEG puts in front.
 
 ### Writing
@@ -174,18 +189,45 @@ Metadata is checked before anything is written, so when it is refused an existin
 - **EXIF** must start with a TIFF header (a leading `Exif\0\0` is accepted). For TIFF its tags must be readable as well.
 - **ICC** must fit the pixels as written, which are never converted. That is an RGB profile, except that a grayscale picture takes a grayscale one in PNG (which allows no other), JPEG and TIFF. The other formats store grayscale as color.
 - **XMP** must be UTF-8 text for PNG and GIF.
-- **JPEG** holds at most 65,527 bytes of EXIF and 65,504 of XMP.
+- **IPTC** must start with a record (`0x1C`).
+- **JPEG** holds at most 65,527 bytes of EXIF and 65,506 of IPTC. XMP over 65,504 bytes is split in two by moving its largest properties to the extended part, and refused only if that cannot be done.
 
 ### Limits
 
 - **TIFF has no EXIF block**: it keeps the same tags among its own. They are collected into a block when reading and merged when writing, so every tag survives but the bytes differ. The thumbnail in the block is dropped, and maker notes that refer to absolute positions (Canon's do) may no longer resolve. A picture's TIFF also always records a resolution, which is read back even if none was given.
 - BigTIFF files give ICC and XMP, not EXIF.
-- JPEG's extended XMP, the part of a packet past 64 KB, is neither read nor written.
 - PNG metadata stored after the pixels is not found.
 - A BMP with a profile is valid but unusual, and **macOS (Preview, `sips`) does not open one**. Clear `metadata.icc` when a BMP has to open everywhere.
 - In AVIF and HEIF the orientation that counts is the container's own, which this module writes to match the EXIF. A file whose EXIF alone records one, as `exiftool` leaves it, is not turned.
 - AVIF and HEIF can describe their colors with `nclx` codes instead of a profile. Those are not returned as ICC, and not carried over.
 - Metadata can only be written along with the pixels; there is no editing a file in place.
+
+## HDR gain maps
+
+A gain map is a second, usually smaller image that tells a viewer how much brighter each part of the picture gets on an HDR display. It is what makes an Ultra HDR photo from a phone glow, and other viewers show the plain picture. `decode_*` returns only that picture, so read the gain map separately and pass it on:
+
+```rust,no_run
+use rust_sak::image::{decode_file, encode_file_with_gain_map, read_gain_map_file, read_metadata_file};
+
+let image = decode_file("photo.jpg")?;
+let metadata = read_metadata_file("photo.jpg")?;
+if let Some(gain_map) = read_gain_map_file("photo.jpg")? {
+    encode_file_with_gain_map(&image, "photo.avif", None, &metadata, &gain_map)?;
+}
+# Ok::<(), rust_sak::image::ImageError>(())
+```
+
+**JPEG, AVIF and HEIF** hold gain maps, and one read from any of them can be written to any other. `ImageFormat::supports_gain_map` tells them from the rest, which have no standard way to store one and give `ImageError::UnsupportedGainMap`. `ImageInfo::hdr` says whether a file has one without decoding anything.
+
+`GainMap` holds the pixels as a `DynamicImage`, the metadata of ISO 21496-1 as raw bytes, and the color space of the HDR rendition where the file gives one.
+
+- **It has to be framed like the picture.** Crop or turn one, and the other needs the same. Resizing only the picture is fine: viewers scale the gain map to fit.
+- **It comes back upright**, like the picture from `decode_*`.
+- **It is written at the picture's quality, or 90 if that is lower**, because its errors show up as wrong brightness.
+- **It was made for the original picture.** After an edit that changes brightness or color it still applies, but no longer exactly.
+- **AVIF and HEIF viewers disagree on turned gain maps.** When the EXIF records an orientation, those two get turned pixels and a normal orientation instead.
+- A JPEG gets both the ISO 21496-1 metadata and the older Ultra HDR properties, for readers that know only one.
+- The private gain maps of iPhones before iOS 18 are not read.
 
 ## RAW decoding (`image-raw`)
 
@@ -243,7 +285,8 @@ The functions below stay as the **narrow** forms, for a caller that wants anythi
 - `ImageFormat::ALL: [ImageFormat; 8]` — every format, in declaration order.
 - `ImageFormat::extension(self) -> &'static str` — canonical lowercase extension.
 - `ImageFormat::extensions(self) -> &'static [&'static str]` — every lowercase extension that selects the format, canonical first (`jpg`, `jpeg` · `tiff`, `tif` · `heif`, `heic`; the others have one).
-- `ImageFormat::supports_metadata(self, MetadataKind) -> bool` — whether the format can store that kind; see [Metadata](#metadata-exif-icc-xmp).
+- `ImageFormat::supports_gain_map(self) -> bool` — whether the format can hold a gain map; see [HDR gain maps](#hdr-gain-maps).
+- `ImageFormat::supports_metadata(self, MetadataKind) -> bool` — whether the format can store that kind; see [Metadata](#metadata-exif-icc-xmp-iptc).
 - `ImageFormat::name(self) -> &'static str` — the display name: `BMP`, `GIF`, `JPEG`, `PNG`, `TIFF`, `AVIF`, `HEIF` or `WebP`.
 
 ### `ImageInfo`
@@ -258,6 +301,7 @@ pub struct ImageInfo {
     pub color_type: image::ColorType,  // the `image` crate's enum (channel layout + sample size)
     pub bit_depth: u8,                 // bits per channel (8/10/12/16/…)
     pub color_profile: Option<String>, // the declared color profile's name, e.g. "Display P3"
+    pub hdr: Option<Hdr>,              // `GainMap`, `Pq` or `Hlg`; `None` for an ordinary picture
 }
 ```
 
@@ -272,6 +316,8 @@ pub struct ImageInfo {
 - **Otherwise `None`:** no profile, an `nclx` combination outside the table, or an ICC profile with no readable description. Nothing is guessed.
 
 For AVIF, HEIF and WebP the profile is read from the container's boxes and chunks, since the codecs would need the whole file for it. A profile that lies past the 64 KiB prefix `probe_file` starts with makes it re-read the file whole, as a header that does not fit already did.
+
+> **Changed after 26.12.0:** `ImageInfo` gained the public `hdr` field. Code that builds an `ImageInfo` with a struct literal must add it.
 
 > **Changed in 26.10.2:** `ImageInfo` gained the public `color_profile` field and is no longer `Copy` (it is still `Clone`). Code that builds an `ImageInfo` with a struct literal must add the field, and code that copied one implicitly must `.clone()` it.
 
@@ -303,6 +349,7 @@ With `image-raw` on, three further variants appear: `Raw(zenraw::RawError)` for 
 - Codec wrappers: `Image(image::ImageError)`, `Io(std::io::Error)`, `Webp(..)`, `Avif(..)`, `Heif(..)` (each with a `From` impl).
 - Dispatch errors: `UnknownExtension`, `UnrecognizedFormat`, `FormatMismatch { expected, options }`.
 - Metadata errors: `UnsupportedMetadata { format, kind }`, `InvalidMetadata { kind, reason }`.
+- Gain map errors: `UnsupportedGainMap { format }`, `InvalidGainMap { reason }`.
 
 Implements `Display` and `std::error::Error`.
 

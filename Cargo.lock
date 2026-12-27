@@ -214,9 +214,9 @@ dependencies = [
 
 [[package]]
 name = "avif-rs"
-version = "26.12.0"
+version = "26.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bd6c1a214f6d58c6ddf486d1f961202d19cab784f531da09d356065292d1541"
+checksum = "0617c3520cc31475f24d1208f5f818e17795816fbb147f2205e24f4e4dd8311b"
 dependencies = [
  "bindgen",
  "image",
@@ -1266,9 +1266,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heif-rs"
-version = "26.12.0"
+version = "26.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f9337649e0f74293695d180dd2551d5f7b913655d772278393a14c8ba61a4e2"
+checksum = "2eea40efdd94e2d8270cd53abb7c9f5e22ef42186068a8649917f6b726b8ca58"
 dependencies = [
  "bindgen",
  "image",
@@ -3341,6 +3341,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rust-sak"
 version = "26.12.0"
 dependencies = [
@@ -3360,6 +3369,7 @@ dependencies = [
  "libloading 0.9.0",
  "liblzma",
  "machine-uid",
+ "md5",
  "moka",
  "o11y-macros",
  "objc2",
@@ -3374,6 +3384,7 @@ dependencies = [
  "rayon",
  "redb",
  "reqwest",
+ "roxmltree",
  "semver",
  "serde",
  "serde_json",

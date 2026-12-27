@@ -88,4 +88,18 @@ pub enum ImageError {
         /// What is wrong with it.
         reason: String,
     },
+    /// The target format has no place for a [`GainMap`](super::GainMap). See
+    /// [`ImageFormat::supports_gain_map`](super::ImageFormat::supports_gain_map).
+    #[error("{format:?} cannot store a gain map")]
+    UnsupportedGainMap {
+        /// The format being encoded to.
+        format: ImageFormat,
+    },
+    /// A [`GainMap`](super::GainMap), read or to be written, does not say how to apply it, or not in a way the target
+    /// format can express.
+    #[error("invalid gain map: {reason}")]
+    InvalidGainMap {
+        /// What is wrong with it.
+        reason: String,
+    },
 }

@@ -10,13 +10,14 @@
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use super::metadata::StoredMetadata;
+use super::metadata::{CheckedMetadata, StoredMetadata};
 
 const EXIF_IFD: u16 = 34665;
 const GPS_IFD: u16 = 34853;
 const INTEROP_IFD: u16 = 40965;
 
 const XMP: u16 = 700;
+const IPTC: u16 = 33723;
 const ICC_PROFILE: u16 = 34675;
 
 const TYPE_BYTE: u16 = 1;
@@ -64,16 +65,29 @@ pub(super) fn read(reader: &mut (impl Read + Seek)) -> io::Result<Option<StoredM
     let Some(mut source) = Source::open(reader)? else {
         return Ok(None);
     };
-    let wanted = |tag| belongs_in_exif(tag) || matches!(tag, XMP | ICC_PROFILE);
+    let wanted = |tag| belongs_in_exif(tag) || matches!(tag, XMP | ICC_PROFILE | IPTC);
     let Some(mut ifd0) = source.directory(source.first, wanted)? else {
         return Ok(Some(StoredMetadata::default()));
     };
 
     let icc = ifd0.remove(&ICC_PROFILE).map(|value| value.data);
     let xmp = ifd0.remove(&XMP).map(|value| value.data);
+    // Some writers store it as 32-bit numbers, padding the end to fill the last one.
+    let iptc = ifd0.remove(&IPTC).map(|value| {
+        let mut data = value.data;
+        let end = data.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+        data.truncate(end.max(data.len().saturating_sub(3)));
+        data
+    });
     let tags = source.follow(ifd0)?;
     let exif = tags.is_descriptive().then(|| tags.into_block()).transpose()?;
-    Ok(Some(StoredMetadata { exif, icc, xmp }))
+    Ok(Some(StoredMetadata {
+        exif,
+        icc,
+        xmp,
+        iptc,
+        ..StoredMetadata::default()
+    }))
 }
 
 /// [`read`] for the ICC profile alone, leaving every other value unread. The outer `None` is again for what is not a
@@ -98,7 +112,8 @@ pub(super) fn is_readable_exif(exif: &[u8]) -> bool {
 ///
 /// A new IFD0 holding the file's tags and the new ones goes at the end, and the header is pointed at it. The old one is
 /// left behind, unused, at a cost of a few hundred bytes.
-pub(super) fn embed(tiff: &mut Vec<u8>, exif: Option<&[u8]>, icc: Option<&[u8]>, xmp: Option<&[u8]>) -> io::Result<()> {
+pub(super) fn embed(tiff: &mut Vec<u8>, metadata: CheckedMetadata<'_>) -> io::Result<()> {
+    let CheckedMetadata { exif, icc, xmp, iptc } = metadata;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "unreadable TIFF directory");
 
     let (mut ifd0, order) = {
@@ -115,6 +130,9 @@ pub(super) fn embed(tiff: &mut Vec<u8>, exif: Option<&[u8]>, icc: Option<&[u8]>,
     }
     if let Some(xmp) = xmp {
         ifd0.insert(XMP, Value::from_bytes(TYPE_BYTE, xmp));
+    }
+    if let Some(iptc) = iptc {
+        ifd0.insert(IPTC, Value::from_bytes(TYPE_UNDEFINED, iptc));
     }
     if let Some(icc) = icc {
         ifd0.insert(ICC_PROFILE, Value::from_bytes(TYPE_UNDEFINED, icc));

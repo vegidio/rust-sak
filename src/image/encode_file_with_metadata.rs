@@ -9,7 +9,7 @@ use super::error::{ImageError, Result};
 use super::metadata::Metadata;
 use super::{EncodeOptions, ImageFormat};
 
-/// [`encode_file`](super::encode_file), with EXIF, ICC and XMP metadata written into the file.
+/// [`encode_file`](super::encode_file), with EXIF, ICC, XMP and IPTC metadata written into the file.
 ///
 /// The metadata is checked before the file is created, so when it is refused an existing file is left as it was.
 ///

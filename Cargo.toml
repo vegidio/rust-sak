@@ -49,14 +49,14 @@ dbg_macro = "warn"
 workspace = true
 
 [dependencies]
-avif = { package = "avif-rs", version = "26.12.0", optional = true }
+avif = { package = "avif-rs", version = "26.12.1", optional = true }
 cap-std = { version = "4.0.3", optional = true }
 # Runs ONNX Runtime's telemetry opt-out under `ai` before `main`, while no other thread can read the environment.
 ctor = { version = "1", optional = true }
 dirs = { version = "7.0", optional = true }
 enough = { version = "0.4", default-features = false, optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
-heif = { package = "heif-rs", version = "26.12.0", optional = true }
+heif = { package = "heif-rs", version = "26.12.1", optional = true }
 hex = { version = "0.4.3", optional = true }
 hmac = { version = "0.13.0", optional = true }
 # Only to rebuild a `reqwest::Response` around a body read under `max_body_bytes`; already in the tree through `reqwest`.
@@ -65,6 +65,8 @@ http = { version = "1", optional = true }
 httpdate = { version = "1.0.3", optional = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff"], optional = true }
 liblzma = { version = "0.4", default-features = false, features = ["static"], optional = true }
+# The ID of an extended XMP packet is, by its specification, an MD5 digest.
+md5 = { version = "0.8.1", optional = true }
 machine-uid = { version = "0.6.0", optional = true }
 moka = { version = "0.12.16", default-features = false, features = ["sync"], optional = true }
 # Deliberately carries no `version`, so it always resolves to the sibling directory. That blocks `cargo publish`,
@@ -102,6 +104,8 @@ ratatui-crossterm = { version = "0.1.2", default-features = false, features = [
 ], optional = true }
 redb = { version = "4.2.0", default-features = false, optional = true }
 reqwest = { version = "0.13.4", features = ["query", "json", "stream"], optional = true }
+# Reads XMP with the position of every element, so an edit leaves the rest of the packet as it was.
+roxmltree = { version = "0.21", optional = true }
 serde = { version = "1.0.228", features = ["derive"], optional = true }
 serde_json = { version = "1.0.150", optional = true }
 semver = { version = "1", optional = true }
@@ -215,7 +219,7 @@ fs = [
     "dep:walkdir",
     "dep:zip",
 ]
-image = ["dep:image", "dep:webp", "dep:avif", "dep:heif", "dep:thiserror"]
+image = ["dep:image", "dep:webp", "dep:avif", "dep:heif", "dep:md5", "dep:roxmltree", "dep:thiserror"]
 image-raw = ["image", "dep:zenraw", "dep:zenpixels", "dep:enough"]
 memo = ["dep:hex", "dep:moka", "dep:postcard", "dep:redb", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror"]
 memo-async = ["memo", "dep:tokio"]
