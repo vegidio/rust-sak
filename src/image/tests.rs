@@ -3,6 +3,7 @@ use ::image::{ColorType, DynamicImage, Rgb, RgbImage};
 use super::dispatch::{make_compatible, writes_grayscale};
 use super::*;
 
+mod exif;
 mod gain_map;
 mod metadata;
 

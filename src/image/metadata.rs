@@ -12,7 +12,7 @@ use super::{exif, jpeg, tiff_ifd, xmp};
 const EXIF_PREFIX: &[u8] = b"Exif\0\0";
 
 /// The largest EXIF block a JPEG holds: one segment, less its length field and the `Exif\0\0` marker.
-const JPEG_MAX_EXIF: usize = 65_535 - 2 - EXIF_PREFIX.len();
+pub(super) const JPEG_MAX_EXIF: usize = 65_535 - 2 - EXIF_PREFIX.len();
 
 /// The largest ICC profile a JPEG holds: 255 numbered segments.
 const JPEG_MAX_ICC: usize = 255 * (65_535 - 2 - 14);
@@ -73,8 +73,7 @@ impl ImageFormat {
 /// [`encode_file_with_metadata`](super::encode_file_with_metadata) or
 /// [`encode_writer_with_metadata`](super::encode_writer_with_metadata). An empty block is the same as `None`.
 ///
-/// This module does not interpret the blocks; a crate such as [`kamadak-exif`](https://docs.rs/kamadak-exif) parses
-/// the EXIF one.
+/// The blocks are carried as they are. [`Exif`](super::Exif) reads and changes the EXIF one.
 ///
 /// ```
 /// use rust_sak::image::{ImageFormat, Metadata, MetadataKind};
@@ -168,9 +167,9 @@ impl Metadata {
             size,
         } = stored;
         let exif = exif.and_then(|exif| {
-            let mut exif = strip_exif_prefix(&exif).to_vec();
+            let exif = strip_exif_prefix(&exif).to_vec();
             let orientation = turn.unwrap_or_else(|| exif::orientation(&exif));
-            exif::turn_upright(&mut exif, orientation, size);
+            let exif = exif::turn_upright(exif, orientation, size);
             has_tiff_header(&exif).then_some(exif)
         });
         let icc = icc.filter(|icc| match color_space(icc) {

@@ -14,6 +14,7 @@
 //!   depth, color profile) from its header without decoding the pixels.
 //! - [`read_metadata_bytes`] / [`read_metadata_file`] — read the EXIF, ICC and XMP blocks ([`Metadata`]) without
 //!   decoding the pixels.
+//! - [`Exif`] — read and change the tags of an EXIF block, leaving the rest of it in place.
 //! - [`rotate`] — turn an image by any angle onto a canvas expanded to contain it, clockwise for a positive
 //!   angle, with the uncovered area left transparent.
 //! - [`fit`] — scale an image down so its longer edge equals a bound, keeping the aspect ratio and never enlarging.
@@ -117,6 +118,7 @@ pub use encode_writer::encode_writer;
 pub use encode_writer_with_gain_map::encode_writer_with_gain_map;
 pub use encode_writer_with_metadata::encode_writer_with_metadata;
 pub use error::{ImageError, Result};
+pub use exif::{Exif, ExifDirectory, ExifTag};
 pub use fit::fit;
 pub use format::ImageFormat;
 pub use format_from_bytes::format_from_bytes;

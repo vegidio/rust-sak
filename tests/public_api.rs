@@ -115,10 +115,10 @@ mod github {
 #[cfg(feature = "image")]
 mod image {
     use rust_sak::image::{
-        Cicp, EncodeOptions, GainMap, Hdr, ImageError, ImageFormat, Metadata, MetadataKind, decode_bytes,
-        encode_file_with_gain_map, encode_file_with_metadata, encode_writer, encode_writer_with_gain_map,
-        encode_writer_with_metadata, format_from_bytes, probe_bytes, read_gain_map_bytes, read_gain_map_file,
-        read_metadata_bytes, read_metadata_file, rotate,
+        Cicp, EncodeOptions, Exif, ExifDirectory, ExifTag, GainMap, Hdr, ImageError, ImageFormat, Metadata,
+        MetadataKind, decode_bytes, encode_file_with_gain_map, encode_file_with_metadata, encode_writer,
+        encode_writer_with_gain_map, encode_writer_with_metadata, format_from_bytes, probe_bytes, read_gain_map_bytes,
+        read_gain_map_file, read_metadata_bytes, read_metadata_file, rotate,
     };
 
     #[test]
@@ -155,6 +155,33 @@ mod image {
         assert!(!ImageFormat::Png.supports_gain_map());
         let err = encode_writer_with_gain_map(&image, &mut Vec::new(), ImageFormat::Png, None, &none, &gain_map);
         assert!(matches!(err, Err(ImageError::UnsupportedGainMap { .. })));
+    }
+
+    #[test]
+    fn exif_is_edited_through_the_public_api() {
+        let rating = ExifTag::new(ExifDirectory::Image, 0x4746);
+        let mut exif = Exif::new();
+        exif.set_text(ExifTag::SOFTWARE, "Editor").unwrap();
+        exif.set_number(rating, 5).unwrap();
+
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4));
+        let metadata = Metadata::default().with_exif(exif);
+        let mut bytes = Vec::new();
+        encode_writer_with_metadata(&image, &mut bytes, ImageFormat::Jpeg, None, &metadata).unwrap();
+
+        let mut exif = Exif::parse(read_metadata_bytes(&bytes).unwrap().exif.unwrap()).unwrap();
+        assert_eq!(exif.text(ExifTag::SOFTWARE).as_deref(), Some("Editor"));
+        assert_eq!(exif.number(rating), Some(5));
+        assert!(exif.remove(rating) && !exif.contains(rating));
+
+        let err = Exif::parse(*b"garbage").unwrap_err();
+        assert!(matches!(
+            err,
+            ImageError::InvalidMetadata {
+                kind: MetadataKind::Exif,
+                ..
+            }
+        ));
     }
 
     #[test]

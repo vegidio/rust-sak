@@ -26,7 +26,7 @@ use rust_sak::image::{
     read_metadata_file, read_metadata_bytes, read_gain_map_file, read_gain_map_bytes,
     encode_file, encode_writer, encode_file_with_metadata, encode_writer_with_metadata,
     encode_file_with_gain_map, encode_writer_with_gain_map,
-    ImageFormat, ImageInfo, Metadata, MetadataKind, GainMap, Cicp, Hdr, EncodeOptions, PngCompression, PngFilter, Preset, Chroma,
+    ImageFormat, ImageInfo, Metadata, MetadataKind, Exif, ExifDirectory, ExifTag, GainMap, Cicp, Hdr, EncodeOptions, PngCompression, PngFilter, Preset, Chroma,
     ImageError, Result,
 };
 ```
@@ -161,7 +161,7 @@ encode_file_with_metadata(&image, "photo.jpg", None, &metadata)?;
 # Ok::<(), rust_sak::image::ImageError>(())
 ```
 
-`Metadata` holds the raw bytes of each kind as a public `Option<Vec<u8>>`, and can be built from nothing with `with_exif`, `with_icc`, `with_xmp` and `with_iptc`. The blocks are not interpreted here; a crate such as [`kamadak-exif`](https://crates.io/crates/kamadak-exif) parses the EXIF one.
+`Metadata` holds the raw bytes of each kind as a public `Option<Vec<u8>>`, and can be built from nothing with `with_exif`, `with_icc`, `with_xmp` and `with_iptc`. They are carried as they are. To read or change what the EXIF says, see [Editing EXIF](#editing-exif).
 
 | Kind | BMP | GIF | JPEG | PNG | TIFF | AVIF | HEIF | WebP |
 |------|-----|-----|------|-----|------|------|------|------|
@@ -176,7 +176,7 @@ encode_file_with_metadata(&image, "photo.jpg", None, &metadata)?;
 
 What comes back describes the pixels `decode_*` returns, so the two can be written out together:
 
-- **The EXIF orientation is reset to normal**, because the decode has applied it. Otherwise every viewer would turn the picture a second time. If that did turn the picture, its recorded width and height are exchanged to match, and the thumbnail, which was not turned, is dropped. Nothing in the block moves, so maker notes stay valid. An orientation repeated inside the XMP is left as it is.
+- **The EXIF orientation is reset to normal**, because the decode has applied it. Otherwise every viewer would turn the picture a second time. If that did turn the picture, its recorded width and height are exchanged to match, and the thumbnail, which was not turned, is removed. Nothing else in the block moves, so maker notes stay valid. An orientation repeated inside the XMP is left as it is.
 - **A profile for other pixels is left out**: a CMYK JPEG decodes to RGB, which its profile does not describe. `ImageInfo::color_profile` still names it.
 - **XMP does not mention other images in the file**, such as a gain map: a new file made from the pixels would not have them.
 - **IPTC is the records alone**, without the Photoshop resources a JPEG wraps them in. One of those is another thumbnail.
@@ -191,6 +191,45 @@ Metadata is checked before anything is written, so when it is refused an existin
 - **XMP** must be UTF-8 text for PNG and GIF.
 - **IPTC** must start with a record (`0x1C`).
 - **JPEG** holds at most 65,527 bytes of EXIF and 65,506 of IPTC. XMP over 65,504 bytes is split in two by moving its largest properties to the extended part, and refused only if that cannot be done.
+
+### Editing EXIF
+
+A new file made from a photo is not quite what the EXIF describes: its size may differ, another program wrote it, and the thumbnail shows the old picture. `Exif` opens a block to put that right:
+
+```rust,no_run
+use rust_sak::image::{Exif, ExifTag, read_metadata_file};
+
+let mut metadata = read_metadata_file("photo.jpg")?;
+if let Some(block) = metadata.exif.take() {
+    let mut exif = Exif::parse(block)?;
+    println!("taken with {:?}", exif.text(ExifTag::MODEL));
+
+    exif.set_text(ExifTag::SOFTWARE, "My Editor 2.0")?;
+    exif.set_size(8000, 6000)?;
+    exif.remove_thumbnail();
+    exif.remove_location();
+    metadata = metadata.with_exif(exif);
+}
+# Ok::<(), rust_sak::image::ImageError>(())
+```
+
+| Method | What it does |
+|--------|--------------|
+| `new()`, `parse(block)` | Starts an empty block, or opens one. `InvalidMetadata` if its first directory is unreadable. |
+| `text(tag)`, `number(tag)`, `contains(tag)` | Read a tag. `None` for one that is missing or of another type. |
+| `set_text(tag, text)`, `set_number(tag, number)` | Set a tag, adding it and its directory if missing. |
+| `set_size(width, height)` | Sets the picture's size everywhere it is recorded. |
+| `remove(tag)` | Removes a tag. For one that points to a directory, removes all of that. |
+| `remove_thumbnail()`, `remove_location()` | Remove the thumbnail, or everything about where the photo was taken. |
+| `compact()` | Lays the block out anew, as small as it gets. |
+| `as_bytes()`, `Vec::from(exif)` | The finished block. `Metadata::with_exif` takes an `Exif` directly. |
+
+`ExifTag` has constants for the common tags, and `ExifTag::new(directory, id)` names any other.
+
+- **What is kept does not move**, so maker notes stay valid. A change is made in place if it fits and otherwise goes at the end of the block.
+- **What is removed is overwritten**, not only unlinked, so a removed location or thumbnail cannot be recovered from the file. The exception is bytes that something else in a damaged block also uses.
+- **The location can be elsewhere too**: in the XMP, the IPTC or a maker note. `remove_location` changes only the EXIF.
+- **A JPEG holds at most `Exif::MAX_JPEG_LEN` bytes.** Call `compact()` on a block that is over. It has to give up the maker note, which cannot be moved, and the thumbnail.
 
 ### Limits
 

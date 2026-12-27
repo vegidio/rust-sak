@@ -738,11 +738,9 @@ pub(super) fn encode_with_gain_map<W: Write>(
         let size = (image.width(), image.height());
         image.apply_orientation(orientation);
         let mut metadata = metadata.clone();
-        metadata.exif = metadata.exif.map(|exif| {
-            let mut exif = strip_exif_prefix(&exif).to_vec();
-            exif::turn_upright(&mut exif, orientation, Some(size));
-            exif
-        });
+        metadata.exif = metadata
+            .exif
+            .map(|exif| exif::turn_upright(strip_exif_prefix(&exif).to_vec(), orientation, Some(size)));
         (image, metadata, gain_map.clone().turned(orientation))
     });
     let (image, metadata, gain_map) = match &turned {

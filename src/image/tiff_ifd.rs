@@ -12,16 +12,17 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::metadata::{CheckedMetadata, StoredMetadata};
 
-const EXIF_IFD: u16 = 34665;
-const GPS_IFD: u16 = 34853;
-const INTEROP_IFD: u16 = 40965;
+pub(super) const EXIF_IFD: u16 = 34665;
+pub(super) const GPS_IFD: u16 = 34853;
+pub(super) const INTEROP_IFD: u16 = 40965;
 
 const XMP: u16 = 700;
 const IPTC: u16 = 33723;
 const ICC_PROFILE: u16 = 34675;
 
-const TYPE_BYTE: u16 = 1;
-const TYPE_LONG: u16 = 4;
+pub(super) const TYPE_BYTE: u16 = 1;
+pub(super) const TYPE_SHORT: u16 = 3;
+pub(super) const TYPE_LONG: u16 = 4;
 const TYPE_UNDEFINED: u16 = 7;
 
 /// The IFD0 tags that say how the picture is shown rather than anything about it. Nearly every TIFF has some, so on
@@ -50,6 +51,19 @@ const DESCRIPTIVE_TAGS: [u16; 15] = [
     40093, // XPAuthor
     40094, // XPKeywords
     40095, // XPSubject
+];
+
+/// The tags whose value is, or has in it, a position in the file. Only the file they come from can follow it.
+const TAGS_WITH_POSITIONS: [u16; 9] = [
+    273,   // StripOffsets
+    279,   // StripByteCounts
+    324,   // TileOffsets
+    325,   // TileByteCounts
+    330,   // SubIFDs
+    513,   // JPEGInterchangeFormat
+    514,   // JPEGInterchangeFormatLength
+    37500, // MakerNote
+    59933, // OffsetSchema, by how much a MakerNote has been moved
 ];
 
 /// Whether an IFD0 tag is part of an EXIF block, either itself or as the pointer to another of its directories.
@@ -143,6 +157,22 @@ pub(super) fn embed(tiff: &mut Vec<u8>, metadata: CheckedMetadata<'_>) -> io::Re
     Ok(())
 }
 
+/// Lays an EXIF block out anew, without the thumbnail and the [`TAGS_WITH_POSITIONS`]. `None` if it is unreadable.
+pub(super) fn rebuild_exif(exif: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut cursor = Cursor::new(exif);
+    let Some(mut source) = Source::open(&mut cursor)? else {
+        return Ok(None);
+    };
+    let Some(ifd0) = source.directory(source.first, |_| true)? else {
+        return Ok(None);
+    };
+    let mut tags = source.follow(ifd0)?;
+    for directory in [&mut tags.ifd0, &mut tags.exif] {
+        directory.retain(|tag, _| !TAGS_WITH_POSITIONS.contains(tag));
+    }
+    tags.into_block().map(Some)
+}
+
 fn read_block(exif: &[u8]) -> io::Result<Option<Tags>> {
     let mut cursor = Cursor::new(exif);
     let Some(mut source) = Source::open(&mut cursor)? else {
@@ -157,34 +187,34 @@ fn read_block(exif: &[u8]) -> io::Result<Option<Tags>> {
 // ── Byte order ────────────────────────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ByteOrder {
+pub(super) enum ByteOrder {
     Little,
     Big,
 }
 
 impl ByteOrder {
-    fn u16(self, value: u16) -> [u8; 2] {
+    pub(super) fn u16(self, value: u16) -> [u8; 2] {
         match self {
             ByteOrder::Little => value.to_le_bytes(),
             ByteOrder::Big => value.to_be_bytes(),
         }
     }
 
-    fn u32(self, value: u32) -> [u8; 4] {
+    pub(super) fn u32(self, value: u32) -> [u8; 4] {
         match self {
             ByteOrder::Little => value.to_le_bytes(),
             ByteOrder::Big => value.to_be_bytes(),
         }
     }
 
-    fn read_u16(self, bytes: [u8; 2]) -> u16 {
+    pub(super) fn read_u16(self, bytes: [u8; 2]) -> u16 {
         match self {
             ByteOrder::Little => u16::from_le_bytes(bytes),
             ByteOrder::Big => u16::from_be_bytes(bytes),
         }
     }
 
-    fn read_u32(self, bytes: [u8; 4]) -> u32 {
+    pub(super) fn read_u32(self, bytes: [u8; 4]) -> u32 {
         match self {
             ByteOrder::Little => u32::from_le_bytes(bytes),
             ByteOrder::Big => u32::from_be_bytes(bytes),
@@ -230,7 +260,7 @@ impl Value {
 
 /// For a field type, the size of one value and of the units that byte order applies to. They differ for the rationals,
 /// which are pairs. `None` for a type TIFF does not define.
-fn type_sizes(kind: u16) -> Option<(usize, usize)> {
+pub(super) fn type_sizes(kind: u16) -> Option<(usize, usize)> {
     match kind {
         1 | 2 | 6 | 7 => Some((1, 1)),   // BYTE, ASCII, SBYTE, UNDEFINED
         3 | 8 => Some((2, 2)),           // SHORT, SSHORT
