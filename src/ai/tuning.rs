@@ -40,6 +40,10 @@ pub struct Tuning {
     /// Graph nodes, by name, the WebGPU plugin must leave to the CPU: the escape hatch for a node whose WebGPU kernel is
     /// broken. Only nodes in the file can be named, and an unknown name is ignored.
     pub webgpu_force_cpu_nodes: Vec<String>,
+    /// Makes the WebGPU plugin (0.6.0 or newer) sum an FP16 model's `MatMul` and `Gemm` products in FP32, which its
+    /// own default does not: a product over thousands of elements otherwise loses precision or overflows. Measure it
+    /// per model, since it can turn off a faster FP16 kernel.
+    pub webgpu_matmul_fp32_accumulation: bool,
 }
 
 /// The engines CoreML may dispatch a model to.
@@ -246,6 +250,9 @@ fn webgpu_options(tuning: &Tuning) -> BTreeMap<String, String> {
         // The plugin splits this option on newlines.
         options.insert("forceCpuNodeNames".to_owned(), tuning.webgpu_force_cpu_nodes.join("\n"));
     }
+    if tuning.webgpu_matmul_fp32_accumulation {
+        options.insert("enableMatmulFp32Accumulation".to_owned(), "1".to_owned());
+    }
     options
 }
 
@@ -387,7 +394,7 @@ mod tests {
 
     #[test]
     fn each_typed_field_changes_only_its_key() {
-        let cases: [(Tuning, ExecutionProvider, &str, &str); 6] = [
+        let cases: [(Tuning, ExecutionProvider, &str, &str); 7] = [
             (
                 Tuning {
                     coreml_compute_units: CoreMlComputeUnits::CpuAndGpu,
@@ -441,6 +448,15 @@ mod tests {
                 ExecutionProvider::WebGpu,
                 "forceCpuNodeNames",
                 "node_pow\nnode_clamp",
+            ),
+            (
+                Tuning {
+                    webgpu_matmul_fp32_accumulation: true,
+                    ..Tuning::default()
+                },
+                ExecutionProvider::WebGpu,
+                "enableMatmulFp32Accumulation",
+                "1",
             ),
         ];
         for (tuning, provider, key, value) in cases {
