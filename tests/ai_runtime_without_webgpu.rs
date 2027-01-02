@@ -18,6 +18,9 @@ async fn a_runtime_without_its_plugin_loads_and_does_not_offer_webgpu() {
     ai::load(&dir).unwrap();
     let supported = Supported::detect(false, false);
     assert!(!supported.webgpu);
+    // The macOS runtime has a WebGPU provider built in, which is not the plugin's.
+    let environment = ai::environment().unwrap();
+    assert_eq!(ai::webgpu_devices(&environment).count(), 0);
     assert_eq!(
         supported.available(),
         [ExecutionProvider::Cpu, ExecutionProvider::CoreMl]

@@ -7,6 +7,7 @@
 
 mod ai_support;
 
+use ort::AsPointer as _;
 use rust_sak::ai::{self, Dependency, LoadError, Supported};
 
 #[tokio::test]
@@ -38,6 +39,16 @@ async fn the_real_runtime_installs_and_loads_and_offers_webgpu() {
     assert_eq!(ort::MINOR_VERSION, 30);
     // The archive's plugin registered and offered this Mac's GPU.
     assert!(Supported::detect(false, false).webgpu);
+    // Only the plugin's device is taken, not the one built into the runtime, which has the same name and comes first.
+    let environment = ai::environment().unwrap();
+    let named: Vec<_> = environment
+        .devices()
+        .filter(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider"))
+        .map(|device| device.ptr())
+        .collect();
+    let plugin: Vec<_> = ai::webgpu_devices(&environment).map(|device| device.ptr()).collect();
+    assert_eq!(named.len(), 2, "the built-in device and the plugin's");
+    assert_eq!(plugin, named[1..]);
     // A second load returns at once, whatever it names.
     assert_eq!(ai::load(&root.path().join("nowhere")), Ok(()));
 }

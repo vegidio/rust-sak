@@ -289,7 +289,7 @@ let paths = CachePaths {
 
 ### WebGPU
 
-WebGPU ships inside the runtime's archive as a plugin (`libonnxruntime_providers_webgpu.dylib`, `.so`, or `onnxruntime_providers_webgpu.dll`). `load` registers it after the environment starts, when `sysinfo::is_webgpu_supported()` says the machine can run WebGPU (on Linux, a Vulkan GPU driver), and `Supported::detect` offers WebGPU when it offered a device. Sessions attach it through its first device. A machine without WebGPU, a missing plugin, a refused one or one with no device leaves WebGPU unoffered, with the reason logged; the load never fails because of it. Each Vulkan device is logged first, which is what makes a WebGPU failure on a two-GPU Linux machine readable.
+WebGPU ships inside the runtime's archive as a plugin (`libonnxruntime_providers_webgpu.dylib`, `.so`, or `onnxruntime_providers_webgpu.dll`). `load` registers it after the environment starts, when `sysinfo::is_webgpu_supported()` says the machine can run WebGPU (on Linux, a Vulkan GPU driver), and `Supported::detect` offers WebGPU when it offered a device. Sessions attach it through its first device. The macOS runtime also has a WebGPU provider of its own built in, under the same name; it is never used, with or without the plugin. A machine without WebGPU, a missing plugin, a refused one or one with no device leaves WebGPU unoffered, with the reason logged; the load never fails because of it. Each Vulkan device is logged first, which is what makes a WebGPU failure on a two-GPU Linux machine readable.
 
 ### Usage
 

@@ -217,7 +217,7 @@ pub fn environment() -> Option<Environment> {
 }
 
 /// The devices the WebGPU plugin registered with `environment`, in the runtime's order. None unless the load
-/// registered the plugin.
+/// registered the plugin: the WebGPU provider built into the macOS runtime is not among them.
 pub fn webgpu_devices(environment: &Environment) -> impl Iterator<Item = Device<'_>> {
     super::webgpu::devices(environment)
 }

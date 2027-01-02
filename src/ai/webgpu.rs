@@ -4,14 +4,23 @@
 //! `RegisterExecutionProviderLibrary` and attached through the devices it offers, never by name. Nothing here is an
 //! error: a machine without WebGPU, a missing plugin, a refused registration or no device each leaves WebGPU unoffered,
 //! with the reason logged, and the load goes on.
+//!
+//! The macOS runtime also has a WebGPU provider built in, whose devices carry the same name as the plugin's and are
+//! listed first. The plugin's are therefore the ones its registration added, never the ones of that name.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use ort::AsPointer as _;
 use ort::device::Device;
 use ort::environment::Environment;
 
 /// The name the plugin's devices report as their execution provider.
 pub(super) const WEBGPU_EP: &str = "WebGpuExecutionProvider";
+
+/// The addresses of the devices the plugin's registration added. The runtime keeps a device at one address for as long
+/// as its library is registered, which here is the process's life. Set once, by the load that registers the plugin.
+static PLUGIN_DEVICES: OnceLock<Vec<usize>> = OnceLock::new();
 
 /// The WebGPU plugin in `dir` for `os`, as `std::env::consts::OS` spells it: `libonnxruntime_providers_webgpu.dylib`
 /// on macOS, `.so` on Linux and `onnxruntime_providers_webgpu.dll` on Windows. `None` when it is not there.
@@ -55,13 +64,19 @@ pub(super) fn register(environment: &Environment, dir: &Path) -> bool {
         return false;
     };
 
+    let built_in: Vec<usize> = named(environment).map(|device| address(&device)).collect();
+
     // The registration lasts for the process: nothing here unregisters it.
     if let Err(error) = environment.register_ep_library("WebGPU", &plugin) {
         tracing::warn!(plugin = %plugin.display(), %error, "WebGPU is not offered: the plugin was refused");
         return false;
     }
 
-    let count = devices(environment).count();
+    let added: Vec<usize> = named(environment)
+        .map(|device| address(&device))
+        .filter(|device| !built_in.contains(device))
+        .collect();
+    let count = PLUGIN_DEVICES.get_or_init(|| added).len();
     if count == 0 {
         tracing::info!(plugin = %plugin.display(), "WebGPU is not offered: the plugin found no device");
         return false;
@@ -70,11 +85,23 @@ pub(super) fn register(environment: &Environment, dir: &Path) -> bool {
     true
 }
 
-/// The devices the WebGPU plugin registered with `environment`, in the runtime's order.
+/// The devices the WebGPU plugin registered with `environment`, in the runtime's order. None before [`register`], and
+/// never the runtime's own built-in ones.
 pub(super) fn devices(environment: &Environment) -> impl Iterator<Item = Device<'_>> {
+    let plugin = PLUGIN_DEVICES.get().map_or(&[][..], Vec::as_slice);
+    named(environment).filter(move |device| plugin.contains(&address(device)))
+}
+
+/// Every WebGPU device in `environment`, the plugin's and the runtime's built-in ones alike.
+fn named(environment: &Environment) -> impl Iterator<Item = Device<'_>> {
     environment
         .devices()
         .filter(|device| device.ep().is_ok_and(|ep| ep == WEBGPU_EP))
+}
+
+/// What tells two devices of one provider apart.
+fn address(device: &Device<'_>) -> usize {
+    device.ptr().addr()
 }
 
 #[cfg(test)]
