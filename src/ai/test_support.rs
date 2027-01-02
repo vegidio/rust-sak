@@ -71,9 +71,11 @@ impl Server {
     }
 
     /// A base URL nothing listens on.
+    ///
+    /// A fixed port below the ephemeral range, never one bound and released: the system can hand a released port to
+    /// another test's server, which then answers.
     pub fn closed_base() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
+        "http://127.0.0.1:1".into()
     }
 
     pub fn base(&self) -> &str {
